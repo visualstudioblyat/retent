@@ -1,0 +1,9 @@
+[package]
+name = "retent-ssa"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+retent-types = { path = "../types" }
+retent-ir = { path = "../ir" }
+serde.workspace = true
