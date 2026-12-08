@@ -145,7 +145,30 @@ pub struct FrameInfo {
 }
 
 fn detect_frame_allocation(ir: &FunctionIr) -> Option<FrameInfo> {
-    // Find Sub effect tagged with RSP register.
+    // Strategy 1 (best): detect from epilogue Add(frame_ptr, Const(N)) tagged RSP.
+    // This gives us the actual frame pointer used in the function body.
+    let entry_rsp = ir.blocks.first().and_then(|b| {
+        b.effects.iter().find(|e| e.reg == retent_ir::reg::RSP).map(|e| e.result)
+    }).unwrap_or(0);
+
+    for block in ir.blocks.iter().rev() {
+        for eff in &block.effects {
+            if eff.opcode == Opcode::Add && eff.reg == retent_ir::reg::RSP {
+                if let Some(c) = block.effects.iter().find(|e| e.result == eff.operands[1] && e.opcode == Opcode::Const) {
+                    let size = c.operands[0] as u64 | ((c.operands[1] as u64) << 32);
+                    if size > 8 && eff.operands[0] != entry_rsp {
+                        return Some(FrameInfo {
+                            frame_ptr: eff.operands[0],
+                            frame_size: size,
+                            entry_rsp,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Strategy 2: Find Sub effect tagged with RSP register.
     for block in &ir.blocks {
         for eff in &block.effects {
             if eff.opcode == Opcode::Sub && eff.reg == retent_ir::reg::RSP {
@@ -164,7 +187,7 @@ fn detect_frame_allocation(ir: &FunctionIr) -> Option<FrameInfo> {
         }
     }
 
-    // Also check exit_regs for RSP and trace backward.
+    // Strategy 2: check exit_regs for RSP and trace backward.
     if let Some(block) = ir.blocks.first() {
         if let Some(&(_, rsp_val)) = block.exit_regs.iter().find(|(r, _)| *r == retent_ir::reg::RSP) {
             if let Some(eff) = block.effects.iter().find(|e| e.result == rsp_val && e.opcode == Opcode::Sub) {
@@ -181,6 +204,37 @@ fn detect_frame_allocation(ir: &FunctionIr) -> Option<FrameInfo> {
             }
         }
     }
+
+    // Strategy 3: detect from epilogue pattern.
+    // If the last block has Add(X, Const(N)) tagged as RSP, then X = rsp - N.
+    // The entry RSP is whichever value is named "rsp" or tagged reg::RSP in entry effects.
+    let entry_rsp = ir.blocks.first().and_then(|b| {
+        b.effects.iter().find(|e| e.reg == retent_ir::reg::RSP).map(|e| e.result)
+    }).or_else(|| {
+        // Find the Arg effect that's closest to RSP (index 6 in SysV, but we didn't emit it as Arg)
+        // Fall back to checking exit_regs of first block.
+        ir.blocks.first().and_then(|b| b.exit_regs.iter().find(|(r, _)| *r == retent_ir::reg::RSP).map(|(_, v)| *v))
+    });
+
+    // Scan ALL blocks for Add(X, Const(N)) where result is tagged RSP.
+    for block in ir.blocks.iter().rev() {
+        for eff in &block.effects {
+            if eff.opcode == Opcode::Add && eff.reg == retent_ir::reg::RSP {
+                // eff.result = rsp restored, eff.operands[0] = frame_ptr, eff.operands[1] = const
+                if let Some(c) = block.effects.iter().find(|e| e.result == eff.operands[1] && e.opcode == Opcode::Const) {
+                    let size = c.operands[0] as u64 | ((c.operands[1] as u64) << 32);
+                    if size > 8 {
+                        return Some(FrameInfo {
+                            frame_ptr: eff.operands[0],
+                            frame_size: size,
+                            entry_rsp: entry_rsp.unwrap_or(0),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     None
 }
 

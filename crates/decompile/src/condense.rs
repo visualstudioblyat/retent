@@ -197,12 +197,22 @@ fn rewrite_frame_refs(expr: &mut Expr, frame_var: VarId, rsp_id: VarId, frame_si
         Expr::BinOp { op: BinOp::Add, lhs, rhs } => {
             if let (Expr::Var(id), Expr::Const(offset, w)) = (lhs.as_ref(), rhs.as_ref()) {
                 if *id == frame_var {
-                    let new_offset = frame_size.wrapping_sub(*offset as u64);
-                    Some(Expr::BinOp {
-                        op: BinOp::Sub,
-                        lhs: Box::new(Expr::Var(rsp_id)),
-                        rhs: Box::new(Expr::Const(new_offset as u64, *w)),
-                    })
+                    let off = *offset as u64;
+                    if off <= frame_size {
+                        // frame_ptr + N where N <= frame_size → rsp - (frame_size - N)
+                        Some(Expr::BinOp {
+                            op: BinOp::Sub,
+                            lhs: Box::new(Expr::Var(rsp_id)),
+                            rhs: Box::new(Expr::Const(frame_size - off, *w)),
+                        })
+                    } else {
+                        // frame_ptr + N where N > frame_size → rsp + (N - frame_size)
+                        Some(Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var(rsp_id)),
+                            rhs: Box::new(Expr::Const(off - frame_size, *w)),
+                        })
+                    }
                 } else { None }
             } else { None }
         }
