@@ -627,6 +627,7 @@ fn extract_const_u64(eff: &Effect) -> u64 {
 mod tests {
     use super::*;
     use retent_ir::{Block, Effect, FunctionIr, Opcode};
+    #[allow(unused_imports)]
     use retent_ssa::StackLayout;
 
     fn make_simple_ir() -> FunctionIr {
