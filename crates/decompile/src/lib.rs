@@ -144,6 +144,11 @@ pub fn decompile_with_strings(
     // Stage 5: Condense — fold temporaries, suppress noise, resolve strings.
     condense::condense_with_strings_and_frame(&mut result.inner, string_resolver, frame_info);
 
+    // Stage 6: Ensure every referenced variable is declared.
+    // The condense pass may remove declarations while keeping references.
+    // This final pass catches any orphaned references.
+    ensure_all_vars_declared(&mut result.inner);
+
     result
 }
 
@@ -153,6 +158,40 @@ pub struct FrameInfo {
     pub frame_ptr: u32,
     pub frame_size: u64,
     pub entry_rsp: u32,
+}
+
+/// Ensure every variable referenced in statements/terminators has a declaration.
+/// Runs AFTER condense to catch orphaned references.
+fn ensure_all_vars_declared(func: &mut retent_emit::SsaFunction) {
+    use std::collections::HashSet;
+
+    // Collect all declared variable IDs.
+    let declared: HashSet<u32> = func.params.iter()
+        .filter_map(|p| p.var_id)
+        .chain(func.locals.iter().map(|l| l.id))
+        .collect();
+
+    // Collect all referenced variable IDs from body.
+    let mut referenced: HashSet<u32> = HashSet::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            collect_all_vars_in_stmt(stmt, &mut referenced);
+        }
+        collect_all_vars_in_terminator(&block.terminator, &mut referenced);
+    }
+
+    // Add declarations for any referenced but undeclared variables.
+    for &vid in &referenced {
+        if vid != 0 && !declared.contains(&vid) {
+            func.locals.push(retent_emit::Local {
+                id: vid,
+                name: None,
+                ty: retent_emit::CType::U64,
+                source: retent_emit::LocalSource::Synthetic,
+                initial_value: None,
+            });
+        }
+    }
 }
 
 fn detect_frame_allocation(ir: &FunctionIr) -> Option<FrameInfo> {

@@ -912,79 +912,97 @@ fn pass_simplify_if_goto_fallthrough(regions: Vec<Region>) -> Vec<Region> {
 /// `if (c) { goto L; } <code>; L:` -> `if (!c) { <code> }`
 ///
 /// This is the most impactful pass: it converts chains of if-goto into
-/// nested if/else blocks.
+/// nested if/else blocks. Processes from the END of the list to handle
+/// inner cascades before outer ones, so nested gotos are resolved before
+/// being wrapped in outer if-bodies.
 fn pass_condition_inversion(regions: Vec<Region>) -> Vec<Region> {
-    let mut result = Vec::new();
-    let mut i = 0;
-    while i < regions.len() {
-        if let Region::IfThenElse { condition, then_body, else_body } = &regions[i] {
-            // Pattern: if (c) { goto L; } with empty else
-            if else_body.is_empty() && then_body.len() == 1 {
-                if let Region::Goto(target) = &then_body[0] {
-                    // Scan forward to find Label(target).
-                    if let Some(label_pos) = find_label_pos(&regions, i + 1, *target) {
-                        // Collect the code between the if and the label.
-                        let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
+    // Process from right to left: build result in reverse, then reverse.
+    // This ensures inner if-gotos in cascades are inverted first.
+    let mut result = regions.clone();
 
-                        // Only do inversion if the in-between code doesn't
-                        // contain gotos to the same target (would be confusing).
-                        if !contains_goto_to(&between, *target) {
-                            let refs = count_goto_refs(&regions, *target);
-                            // If this is the only goto to target, we can remove
-                            // the label too.
-                            let keep_label = refs > 1;
-
-                            result.push(Region::IfThenElse {
-                                condition: negate_expr(condition),
-                                then_body: between,
-                                else_body: vec![],
-                            });
-
-                            if keep_label {
-                                // Skip to just before the label (keep it).
-                                i = label_pos;
-                            } else {
-                                // Skip past the label too.
-                                i = label_pos + 1;
-                            }
-                            continue;
-                        }
-                    }
-                }
+    // Find all invertible positions, starting from the end.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        // Scan from the end to find the LAST invertible if-goto.
+        let mut i = result.len();
+        while i > 0 {
+            i -= 1;
+            if let Some((new_regions, skip_to)) = try_invert_at(&result, i) {
+                // Rebuild result: regions[0..i] + inverted + regions[skip_to..]
+                let mut new_result = result[..i].to_vec();
+                new_result.extend(new_regions);
+                new_result.extend_from_slice(&result[skip_to..]);
+                result = new_result;
+                changed = true;
+                break; // Restart from the end after each change.
             }
+        }
+    }
 
-            // Pattern: if (c) { <code> } else { goto L; } with code and empty-else
-            // -> try inverting: if (!c) { goto L; } ... -> if (c) { between }
-            if then_body.is_empty() && else_body.len() == 1 {
-                if let Region::Goto(target) = &else_body[0] {
-                    if let Some(label_pos) = find_label_pos(&regions, i + 1, *target) {
-                        let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
-                        if !contains_goto_to(&between, *target) {
-                            let refs = count_goto_refs(&regions, *target);
-                            let keep_label = refs > 1;
+    result
+}
 
-                            result.push(Region::IfThenElse {
-                                condition: condition.clone(),
-                                then_body: between,
-                                else_body: vec![],
-                            });
+/// Try to invert the if-goto at position `i` in the region list.
+/// Returns the replacement regions and the index to skip to.
+fn try_invert_at(regions: &[Region], i: usize) -> Option<(Vec<Region>, usize)> {
+    if let Region::IfThenElse { condition, then_body, else_body } = &regions[i] {
+        // Pattern: if (c) { goto L; } with empty else
+        if else_body.is_empty() && then_body.len() == 1 {
+            if let Region::Goto(target) = &then_body[0] {
+                if let Some(label_pos) = find_label_pos(regions, i + 1, *target) {
+                    let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
+                    if !contains_goto_to(&between, *target) {
+                        let refs = count_goto_refs(regions, *target);
+                        let keep_label = refs > 1;
 
-                            if keep_label {
-                                i = label_pos;
-                            } else {
-                                i = label_pos + 1;
-                            }
-                            continue;
-                        }
+                        let mut replacement = vec![Region::IfThenElse {
+                            condition: negate_expr(condition),
+                            then_body: between,
+                            else_body: vec![],
+                        }];
+
+                        let skip_to = if keep_label {
+                            label_pos
+                        } else {
+                            label_pos + 1
+                        };
+
+                        return Some((replacement, skip_to));
                     }
                 }
             }
         }
 
-        result.push(regions[i].clone());
-        i += 1;
+        // Pattern: if (c) { } else { goto L; }
+        if then_body.is_empty() && else_body.len() == 1 {
+            if let Region::Goto(target) = &else_body[0] {
+                if let Some(label_pos) = find_label_pos(regions, i + 1, *target) {
+                    let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
+                    if !contains_goto_to(&between, *target) {
+                        let refs = count_goto_refs(regions, *target);
+                        let keep_label = refs > 1;
+
+                        let replacement = vec![Region::IfThenElse {
+                            condition: condition.clone(),
+                            then_body: between,
+                            else_body: vec![],
+                        }];
+
+                        let skip_to = if keep_label {
+                            label_pos
+                        } else {
+                            label_pos + 1
+                        };
+
+                        return Some((replacement, skip_to));
+                    }
+                }
+            }
+        }
     }
-    result
+
+    None
 }
 
 /// Pass 4: Remove trailing gotos from if-bodies when the target follows
