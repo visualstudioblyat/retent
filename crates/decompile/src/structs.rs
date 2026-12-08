@@ -358,6 +358,12 @@ fn rewrite_statements(func: &mut SsaFunction, rewrites: &HashMap<u32, RewriteInf
         for stmt in &mut block.stmts {
             rewrite_stmt(stmt, rewrites, defs);
         }
+        // Also rewrite expressions in terminators — conditions may contain
+        // struct field loads like `*(uint32_t *)(arg0 + 0xa8)` that should
+        // become `arg0->field_a8`.
+        if let retent_emit::Terminator::CondBranch { condition, .. } = &mut block.terminator {
+            rewrite_expr(condition, rewrites, defs);
+        }
     }
 }
 
@@ -580,6 +586,7 @@ pub fn recover(func: &mut SsaFunction) {
 
     // Phase 4: Rewrite expressions.
     let defs = build_def_map(func);
+
     rewrite_statements(func, &rewrites, &defs);
 
     // Post-rewrite: clean up stores with Arrow addresses.
