@@ -417,7 +417,7 @@ fn build_function(
     };
 
     // Build basic blocks with high-level statements.
-    let blocks = build_blocks(ctx);
+    let blocks = build_blocks(ctx, &return_type);
 
     // Collect all ValueIds from phi nodes and ensure they're declared as locals.
     let mut declared: std::collections::HashSet<u32> = locals.iter().map(|l| l.id).collect();
@@ -703,20 +703,62 @@ fn infer_local_type(ctx: &PipelineCtx, var_id: u32, width_bytes: u16) -> CType {
     CType::from_width(width_bytes * 8)
 }
 
-/// Infer the return type from Return effects and type recovery.
+/// Infer the return type from Return effects, exit_regs, and type recovery.
 fn infer_return_type(ctx: &PipelineCtx) -> CType {
-    // Look for Return effects and check if they have a value.
     let mut has_return_value = false;
     let mut return_value_id = None;
 
     for block in &ctx.ir.blocks {
-        for eff in &block.effects {
-            if eff.opcode == Opcode::Return {
-                // If the return effect references a value (operands[0] != 0
-                // or the effect has a non-zero width), there's a return value.
-                if eff.operands[0] != 0 || eff.width > 0 {
+        // Check if this block has a Return terminator.
+        let has_return = block.effects.iter().any(|e| e.opcode == Opcode::Return);
+        if !has_return {
+            continue;
+        }
+
+        // Strategy 1: Check exit_regs for RAX — the IR records which ValueId
+        // is in RAX at block exit.
+        if let Some(&(_, rax_val)) = block.exit_regs.iter().find(|(r, _)| *r == retent_ir::reg::RAX) {
+            has_return_value = true;
+            return_value_id = Some(rax_val);
+            continue;
+        }
+
+        // Strategy 2: Scan for effects tagged with RAX before the Return.
+        if let Some(ret_idx) = block.effects.iter().rposition(|e| e.opcode == Opcode::Return) {
+            for i in (0..ret_idx).rev() {
+                let eff = &block.effects[i];
+                if eff.reg == retent_ir::reg::RAX {
                     has_return_value = true;
-                    return_value_id = Some(eff.operands[0]);
+                    return_value_id = Some(eff.result);
+                    break;
+                }
+            }
+        }
+
+        // Strategy 3: Check Return effect operands (original behaviour).
+        for eff in &block.effects {
+            if eff.opcode == Opcode::Return && (eff.operands[0] != 0 || eff.width > 0) {
+                has_return_value = true;
+                return_value_id = Some(eff.operands[0]);
+            }
+        }
+
+        // Strategy 4: Tail call — if the last call before Return feeds
+        // directly into the return, the function returns non-void.
+        if !has_return_value {
+            if let Some(ret_idx) = block.effects.iter().rposition(|e| e.opcode == Opcode::Return) {
+                for i in (0..ret_idx).rev() {
+                    if block.effects[i].opcode == Opcode::Call {
+                        has_return_value = true;
+                        return_value_id = Some(block.effects[i].result);
+                        break;
+                    }
+                    // Skip non-effectful effects between call and return.
+                    if !matches!(block.effects[i].opcode,
+                        Opcode::Const | Opcode::Undefined | Opcode::Opaque)
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -726,7 +768,7 @@ fn infer_return_type(ctx: &PipelineCtx) -> CType {
         return CType::Void;
     }
 
-    // Try type recovery.
+    // Try type recovery on the return value.
     if let Some(value_id) = return_value_id {
         if let Some(ref result) = ctx.type_result {
             if let Some(info) = result.types.get(&value_id) {
@@ -742,8 +784,28 @@ fn infer_return_type(ctx: &PipelineCtx) -> CType {
 }
 
 /// Build basic blocks with high-level statements.
-fn build_blocks(ctx: &PipelineCtx) -> Vec<SsaBlock> {
+fn build_blocks(ctx: &PipelineCtx, return_type: &CType) -> Vec<SsaBlock> {
     let mut blocks = Vec::new();
+    let is_void = matches!(return_type, CType::Void);
+
+    // Debug: dump return block info
+    for block in &ctx.ir.blocks {
+        let has_explicit_ret = block.effects.iter().any(|e| e.opcode == Opcode::Return);
+        let is_implicit_ret = block.successors.is_empty() && !has_explicit_ret
+            && !block.effects.iter().any(|e| e.opcode == Opcode::Unreachable);
+        if has_explicit_ret || is_implicit_ret {
+            let rax = block.exit_regs.iter().find(|(r, _)| *r == retent_ir::reg::RAX);
+            let rax_tagged: Vec<_> = block.effects.iter()
+                .filter(|e| e.reg == retent_ir::reg::RAX)
+                .map(|e| format!("v{}({:?})", e.result, e.opcode))
+                .collect();
+            let last_call = block.effects.iter().rev()
+                .find(|e| e.opcode == Opcode::Call)
+                .map(|e| format!("v{}", e.result));
+            eprintln!("[return-dbg] block {} explicit={} implicit={} exit_regs_rax={:?} rax_tagged=[{}] last_call={:?} is_void={} n_exit_regs={}",
+                block.id, has_explicit_ret, is_implicit_ret, rax, rax_tagged.join(", "), last_call, is_void, block.exit_regs.len());
+        }
+    }
 
     for (block_idx, block) in ctx.ir.blocks.iter().enumerate() {
         let stmts = build_block_statements(ctx, block, block_idx);
@@ -754,8 +816,21 @@ fn build_blocks(ctx: &PipelineCtx) -> Vec<SsaBlock> {
 
         // Add return value for Return terminators.
         let mut stmts = stmts;
-        if matches!(terminator, Terminator::Return) {
-            if let Some(ret_val) = find_return_value(block) {
+        let has_ret_term = matches!(terminator, Terminator::Return);
+        // Log all blocks and their terminators to debug return detection.
+        let term_str = match &terminator {
+            Terminator::Return => "Return",
+            Terminator::Branch(_) => "Branch",
+            Terminator::CondBranch { .. } => "CondBranch",
+            Terminator::Unreachable => "Unreachable",
+        };
+        if block.successors.is_empty() || has_ret_term {
+            eprintln!("[return-dbg] build_blocks block {} term={} successors={:?} is_void={}", block.id, term_str, block.successors, is_void);
+        }
+        if has_ret_term && !is_void {
+            let ret_val = find_return_value(ctx, block, &mut stmts);
+            eprintln!("[return-dbg] build_blocks block {} find_return_value => {:?}", block.id, ret_val.is_some());
+            if let Some(ret_val) = ret_val {
                 stmts.push(Statement::Return(Some(ret_val)));
             }
         }
@@ -1165,34 +1240,182 @@ fn build_terminator(ctx: &PipelineCtx, block: &retent_ir::Block) -> Terminator {
     }
 }
 
-fn find_return_value(block: &retent_ir::Block) -> Option<Expr> {
-    // Use exit_regs: the return value is whatever's in RAX at block exit.
+/// Find the return value expression for a block that ends with Return.
+///
+/// Checks exit_regs for RAX, then scans for RAX-tagged effects, then
+/// detects tail-call patterns. When a tail call is found, the matching
+/// Call statement is removed from `stmts` so the emitter produces
+/// `return func(args)` instead of `v = func(args); return v;`.
+fn find_return_value(
+    ctx: &PipelineCtx,
+    block: &retent_ir::Block,
+    stmts: &mut Vec<Statement>,
+) -> Option<Expr> {
+    // Strategy 1: Use exit_regs — the IR records which ValueId is in RAX
+    // at block exit.
     if let Some(&(_, rax_val)) = block.exit_regs.iter().find(|(r, _)| *r == retent_ir::reg::RAX) {
-        // Find the effect that produced this value
-        if let Some(eff) = block.effects.iter().find(|e| e.result == rax_val) {
-            if eff.opcode == Opcode::Const {
-                let val = eff.operands[0] as u64 | ((eff.operands[1] as u64) << 32);
-                return Some(Expr::Const(val, 32));
-            }
-            return Some(Expr::Var(eff.result));
-        }
-        // RAX value wasn't defined in this block — it was passed through
-        return Some(Expr::Var(rax_val));
+        return Some(trace_value_to_expr(ctx, block, rax_val, stmts));
     }
 
-    // Fallback: scan for effects tagged with RAX register
-    let ret_idx = block.effects.iter().rposition(|e| e.opcode == Opcode::Return)?;
-    for i in (0..ret_idx).rev() {
-        let eff = &block.effects[i];
-        if eff.reg == retent_ir::reg::RAX {
-            if eff.opcode == Opcode::Const {
-                let val = eff.operands[0] as u64 | ((eff.operands[1] as u64) << 32);
-                return Some(Expr::Const(val, 32));
+    // Strategy 2: Scan for effects tagged with RAX register before Return.
+    if let Some(ret_idx) = block.effects.iter().rposition(|e| e.opcode == Opcode::Return) {
+        for i in (0..ret_idx).rev() {
+            let eff = &block.effects[i];
+            if eff.reg == retent_ir::reg::RAX {
+                return Some(trace_value_to_expr(ctx, block, eff.result, stmts));
             }
-            return Some(Expr::Var(eff.result));
         }
     }
+
+    // Strategy 3: Tail call — if the last call before Return feeds
+    // directly into the return, the call result is the return value.
+    if let Some(ret_idx) = block.effects.iter().rposition(|e| e.opcode == Opcode::Return) {
+        for i in (0..ret_idx).rev() {
+            let eff = &block.effects[i];
+            if eff.opcode == Opcode::Call {
+                return Some(trace_value_to_expr(ctx, block, eff.result, stmts));
+            }
+            // Skip non-effectful effects between call and return.
+            if !matches!(eff.opcode, Opcode::Const | Opcode::Undefined | Opcode::Opaque) {
+                break;
+            }
+        }
+    }
+
     None
+}
+
+/// Trace a ValueId to its defining expression, building a rich Expr tree.
+///
+/// For constants → Expr::Const.
+/// For call results → Expr::Call (and removes the matching Call statement).
+/// For arithmetic/comparisons → Expr::BinOp with the full sub-expression.
+/// For loads → Expr::Load.
+/// For casts → Expr::Cast.
+/// Otherwise → Expr::Var (variable reference).
+fn trace_value_to_expr(
+    ctx: &PipelineCtx,
+    block: &retent_ir::Block,
+    value_id: ValueId,
+    stmts: &mut Vec<Statement>,
+) -> Expr {
+    // 1. Check local block effects first (most accurate).
+    if let Some(eff) = block.effects.iter().find(|e| e.result == value_id) {
+        match eff.opcode {
+            Opcode::Const => {
+                let val = extract_const_u64(eff);
+                return Expr::Const(val, eff.width.max(32));
+            }
+            Opcode::Call => {
+                return build_return_call_expr(ctx, value_id, stmts);
+            }
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::DivU
+            | Opcode::DivS | Opcode::RemU | Opcode::RemS
+            | Opcode::And | Opcode::Or | Opcode::Xor
+            | Opcode::Shl | Opcode::ShrU | Opcode::ShrS => {
+                let lhs = value_to_expr(ctx, eff.operands[0]);
+                let rhs = value_to_expr(ctx, eff.operands[1]);
+                let op = opcode_to_binop(eff.opcode);
+                return Expr::BinOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Opcode::CmpEq | Opcode::CmpNe | Opcode::CmpLtU
+            | Opcode::CmpLtS | Opcode::CmpLeU | Opcode::CmpLeS => {
+                let lhs = value_to_expr(ctx, eff.operands[0]);
+                let rhs = value_to_expr(ctx, eff.operands[1]);
+                let op = opcode_to_binop(eff.opcode);
+                return Expr::BinOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+            }
+            Opcode::Load => {
+                let addr = value_to_expr(ctx, eff.operands[0]);
+                return Expr::Load {
+                    addr: Box::new(addr),
+                    width: eff.width,
+                };
+            }
+            Opcode::Extend | Opcode::ZeroExtend | Opcode::SignExtend
+            | Opcode::Truncate => {
+                let inner = value_to_expr(ctx, eff.operands[0]);
+                let ty = CType::from_width(eff.width);
+                return Expr::Cast {
+                    ty,
+                    expr: Box::new(inner),
+                };
+            }
+            _ => {
+                return Expr::Var(value_id);
+            }
+        }
+    }
+
+    // 2. Check global value_defs (value defined in another block).
+    if let Some(eff) = ctx.value_defs.get(&value_id).copied() {
+        match eff.opcode {
+            Opcode::Const => {
+                let val = extract_const_u64(&eff);
+                return Expr::Const(val, eff.width.max(32));
+            }
+            Opcode::Call => {
+                return build_return_call_expr(ctx, value_id, stmts);
+            }
+            _ => {}
+        }
+    }
+
+    Expr::Var(value_id)
+}
+
+/// Build an Expr::Call for a return value that comes from a function call.
+///
+/// Also removes the matching Call statement from `stmts` so the emitter
+/// produces `return func(args)` instead of `v = func(args); return v;`.
+fn build_return_call_expr(
+    ctx: &PipelineCtx,
+    call_value: ValueId,
+    stmts: &mut Vec<Statement>,
+) -> Expr {
+    // Find the matching call site by call_id or return_info.value.
+    let site = ctx.call_sites.iter().find(|s| {
+        s.call_id == call_value
+            || s.return_info.as_ref().map_or(false, |r| r.value == call_value)
+    });
+
+    if let Some(site) = site {
+        let (target, args) = calls::call_site_to_expr_resolved(site, &ctx.value_defs);
+
+        // Remove the matching Call statement to avoid duplicate emission.
+        let ret_val = site.return_info.as_ref().map(|r| r.value);
+        let call_id = site.call_id;
+        stmts.retain(|s| {
+            if let Statement::Call { result: Some(r), .. } = s {
+                *r != call_value && *r != call_id
+                    && ret_val.map_or(true, |rv| *r != rv)
+            } else {
+                true
+            }
+        });
+
+        let name = match target {
+            CallTarget::Direct(n) => n,
+            CallTarget::Address(a) => format!("sub_{:x}", a),
+            CallTarget::Indirect(ref e) => {
+                return Expr::Call {
+                    name: format!("({})", retent_emit::format_expr(e)),
+                    args,
+                };
+            }
+        };
+        return Expr::Call { name, args };
+    }
+
+    Expr::Var(call_value)
 }
 
 /// Convert a ValueId to an expression.
