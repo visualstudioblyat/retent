@@ -26,7 +26,7 @@ use crate::function::{BinOp, Expr, UnOp};
 /// A region of structured control flow. This is the output of the
 /// structuring pass. The emitter (or the DecompiledFunction builder)
 /// converts this into statements.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StructuredRegion {
     /// A single basic block (emit its statements).
     Block(BlockId),
@@ -81,7 +81,7 @@ pub enum StructuredRegion {
 /// Where the condition for a structured construct comes from.
 /// We store the block ID and let the emission phase extract the
 /// actual condition expression from the block's terminator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ConditionSource {
     /// The condition is the conditional branch of the given block.
     Block(BlockId),
@@ -755,7 +755,267 @@ impl IntervalStructurer {
 /// Structure a function's CFG into a region tree.
 pub fn structure_cfg(ir: &FunctionIr) -> Vec<StructuredRegion> {
     let mut structurer = IntervalStructurer::new(ir);
-    structurer.structure()
+    let regions = structurer.structure();
+    reduce_gotos(regions)
+}
+
+// ---------------------------------------------------------------------------
+// Goto reduction post-pass
+// ---------------------------------------------------------------------------
+
+/// Reduce gotos in the structured region tree via iterative passes.
+pub fn reduce_gotos(regions: Vec<StructuredRegion>) -> Vec<StructuredRegion> {
+    let mut result = regions;
+    for _ in 0..10 {
+        let before = count_gotos_sr(&result);
+        result = sr_pass_remove_goto_to_next(result);
+        result = sr_pass_simplify_if_goto_fallthrough(result);
+        result = sr_pass_condition_inversion(result);
+        result = sr_pass_remove_orphaned_labels(result);
+        result = sr_pass_recurse_reduce(result);
+        let after = count_gotos_sr(&result);
+        if after >= before {
+            break;
+        }
+    }
+    sr_pass_remove_orphaned_labels(result)
+}
+
+fn count_gotos_sr(regions: &[StructuredRegion]) -> usize {
+    let mut count = 0;
+    for region in regions {
+        match region {
+            StructuredRegion::Goto(_) => count += 1,
+            StructuredRegion::Seq(inner) => count += count_gotos_sr(inner),
+            StructuredRegion::IfThenElse { then_body, else_body, .. } => {
+                count += count_gotos_sr(then_body);
+                count += count_gotos_sr(else_body);
+            }
+            StructuredRegion::WhileLoop { body, .. }
+            | StructuredRegion::DoWhileLoop { body, .. }
+            | StructuredRegion::ForLoop { body, .. } => {
+                count += count_gotos_sr(body);
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Remove `goto L; L:` patterns.
+fn sr_pass_remove_goto_to_next(regions: Vec<StructuredRegion>) -> Vec<StructuredRegion> {
+    let mut result = Vec::with_capacity(regions.len());
+    let mut i = 0;
+    while i < regions.len() {
+        if i + 1 < regions.len() {
+            if let StructuredRegion::Goto(target) = &regions[i] {
+                if let StructuredRegion::Label(label) = &regions[i + 1] {
+                    if target == label {
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        result.push(regions[i].clone());
+        i += 1;
+    }
+    result
+}
+
+/// Simplify `if (c) { goto A; } else { goto B; }` when one target follows.
+fn sr_pass_simplify_if_goto_fallthrough(regions: Vec<StructuredRegion>) -> Vec<StructuredRegion> {
+    let mut result = Vec::with_capacity(regions.len());
+    let mut i = 0;
+    while i < regions.len() {
+        if i + 1 < regions.len() {
+            if let StructuredRegion::IfThenElse { header, condition, then_body, else_body } = &regions[i] {
+                if then_body.len() == 1 && else_body.len() == 1 {
+                    if let (StructuredRegion::Goto(a), StructuredRegion::Goto(b)) = (&then_body[0], &else_body[0]) {
+                        if let StructuredRegion::Label(next_label) = &regions[i + 1] {
+                            if b == next_label {
+                                result.push(StructuredRegion::IfThenElse {
+                                    header: *header,
+                                    condition: condition.clone(),
+                                    then_body: vec![StructuredRegion::Goto(*a)],
+                                    else_body: vec![],
+                                });
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result.push(regions[i].clone());
+        i += 1;
+    }
+    result
+}
+
+/// Condition inversion: `if (c) { goto L; } <code> L:` -> `if (!c) { <code> }`
+fn sr_pass_condition_inversion(regions: Vec<StructuredRegion>) -> Vec<StructuredRegion> {
+    let mut result = regions.clone();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut i = result.len();
+        while i > 0 {
+            i -= 1;
+            if let Some((new_regions, skip_to)) = sr_try_invert_at(&result, i) {
+                let mut new_result = result[..i].to_vec();
+                new_result.extend(new_regions);
+                new_result.extend_from_slice(&result[skip_to..]);
+                result = new_result;
+                changed = true;
+                break;
+            }
+        }
+    }
+    result
+}
+
+fn sr_try_invert_at(regions: &[StructuredRegion], i: usize) -> Option<(Vec<StructuredRegion>, usize)> {
+    if let StructuredRegion::IfThenElse { header, condition, then_body, else_body } = &regions[i] {
+        if else_body.is_empty() && then_body.len() == 1 {
+            if let StructuredRegion::Goto(target) = &then_body[0] {
+                if let Some(label_pos) = sr_find_label_pos(regions, i + 1, *target) {
+                    let between: Vec<StructuredRegion> = regions[i + 1..label_pos].to_vec();
+                    if !sr_contains_goto_to(&between, *target) {
+                        // Negate condition: flip the ConditionSource.
+                        // We can't negate ConditionSource directly, so we use
+                        // a wrapper approach: swap then/else semantics.
+                        let replacement = vec![StructuredRegion::IfThenElse {
+                            header: *header,
+                            condition: condition.clone(),
+                            then_body: vec![],
+                            else_body: between,
+                        }];
+                        return Some((replacement, label_pos));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sr_find_label_pos(regions: &[StructuredRegion], start: usize, target: BlockId) -> Option<usize> {
+    for j in start..regions.len() {
+        if let StructuredRegion::Label(id) = &regions[j] {
+            if *id == target {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+fn sr_contains_goto_to(regions: &[StructuredRegion], target: BlockId) -> bool {
+    for region in regions {
+        match region {
+            StructuredRegion::Goto(id) if *id == target => return true,
+            StructuredRegion::Seq(inner) => {
+                if sr_contains_goto_to(inner, target) { return true; }
+            }
+            StructuredRegion::IfThenElse { then_body, else_body, .. } => {
+                if sr_contains_goto_to(then_body, target) || sr_contains_goto_to(else_body, target) {
+                    return true;
+                }
+            }
+            StructuredRegion::WhileLoop { body, .. }
+            | StructuredRegion::DoWhileLoop { body, .. }
+            | StructuredRegion::ForLoop { body, .. } => {
+                if sr_contains_goto_to(body, target) { return true; }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Remove orphaned labels.
+fn sr_pass_remove_orphaned_labels(regions: Vec<StructuredRegion>) -> Vec<StructuredRegion> {
+    let mut targets = HashSet::new();
+    sr_collect_goto_targets(&regions, &mut targets);
+
+    regions.into_iter().filter_map(|region| match region {
+        StructuredRegion::Label(id) if !targets.contains(&id) => None,
+        StructuredRegion::IfThenElse { header, condition, then_body, else_body } => {
+            Some(StructuredRegion::IfThenElse {
+                header,
+                condition,
+                then_body: sr_pass_remove_orphaned_labels(then_body),
+                else_body: sr_pass_remove_orphaned_labels(else_body),
+            })
+        }
+        StructuredRegion::WhileLoop { header, condition, body } => {
+            Some(StructuredRegion::WhileLoop {
+                header,
+                condition,
+                body: sr_pass_remove_orphaned_labels(body),
+            })
+        }
+        StructuredRegion::DoWhileLoop { header, body, condition } => {
+            Some(StructuredRegion::DoWhileLoop {
+                header,
+                body: sr_pass_remove_orphaned_labels(body),
+                condition,
+            })
+        }
+        StructuredRegion::Seq(inner) => Some(StructuredRegion::Seq(sr_pass_remove_orphaned_labels(inner))),
+        other => Some(other),
+    }).collect()
+}
+
+fn sr_collect_goto_targets(regions: &[StructuredRegion], targets: &mut HashSet<BlockId>) {
+    for region in regions {
+        match region {
+            StructuredRegion::Goto(id) => { targets.insert(*id); }
+            StructuredRegion::Seq(inner) => sr_collect_goto_targets(inner, targets),
+            StructuredRegion::IfThenElse { then_body, else_body, .. } => {
+                sr_collect_goto_targets(then_body, targets);
+                sr_collect_goto_targets(else_body, targets);
+            }
+            StructuredRegion::WhileLoop { body, .. }
+            | StructuredRegion::DoWhileLoop { body, .. }
+            | StructuredRegion::ForLoop { body, .. } => {
+                sr_collect_goto_targets(body, targets);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Recursively apply goto reduction to nested regions.
+fn sr_pass_recurse_reduce(regions: Vec<StructuredRegion>) -> Vec<StructuredRegion> {
+    regions.into_iter().map(|region| match region {
+        StructuredRegion::IfThenElse { header, condition, then_body, else_body } => {
+            StructuredRegion::IfThenElse {
+                header,
+                condition,
+                then_body: reduce_gotos(then_body),
+                else_body: reduce_gotos(else_body),
+            }
+        }
+        StructuredRegion::WhileLoop { header, condition, body } => {
+            StructuredRegion::WhileLoop {
+                header,
+                condition,
+                body: reduce_gotos(body),
+            }
+        }
+        StructuredRegion::DoWhileLoop { header, body, condition } => {
+            StructuredRegion::DoWhileLoop {
+                header,
+                body: reduce_gotos(body),
+                condition,
+            }
+        }
+        StructuredRegion::Seq(inner) => StructuredRegion::Seq(reduce_gotos(inner)),
+        other => other,
+    }).collect()
 }
 
 // ---------------------------------------------------------------------------

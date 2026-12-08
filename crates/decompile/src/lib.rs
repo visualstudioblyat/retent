@@ -160,18 +160,38 @@ pub struct FrameInfo {
     pub entry_rsp: u32,
 }
 
-/// Ensure every variable referenced in statements/terminators has a declaration.
-/// Runs AFTER condense to catch orphaned references.
+/// Final cleanup pass — ensure the output is valid C.
+/// Runs AFTER condense to fix orphaned references, void variables,
+/// duplicate declarations, and undefined labels.
 fn ensure_all_vars_declared(func: &mut retent_emit::SsaFunction) {
     use std::collections::HashSet;
 
-    // Collect all declared variable IDs.
+    // --- Fix C: Remove void-typed locals (void x; doesn't compile) ---
+    func.locals.retain(|l| !matches!(l.ty, retent_emit::CType::Void));
+
+    // --- Fix D: Deduplicate locals by name ---
+    {
+        let mut seen_names: HashSet<String> = HashSet::new();
+        let mut seen_ids: HashSet<u32> = HashSet::new();
+        func.locals.retain(|l| {
+            if !seen_ids.insert(l.id) {
+                return false; // Duplicate ID
+            }
+            if let Some(ref name) = l.name {
+                if !seen_names.insert(name.clone()) {
+                    return false; // Duplicate name
+                }
+            }
+            true
+        });
+    }
+
+    // --- Fix A/original: Ensure every referenced var is declared ---
     let declared: HashSet<u32> = func.params.iter()
         .filter_map(|p| p.var_id)
         .chain(func.locals.iter().map(|l| l.id))
         .collect();
 
-    // Collect all referenced variable IDs from body.
     let mut referenced: HashSet<u32> = HashSet::new();
     for block in &func.blocks {
         for stmt in &block.stmts {
@@ -180,7 +200,6 @@ fn ensure_all_vars_declared(func: &mut retent_emit::SsaFunction) {
         collect_all_vars_in_terminator(&block.terminator, &mut referenced);
     }
 
-    // Add declarations for any referenced but undeclared variables.
     for &vid in &referenced {
         if vid != 0 && !declared.contains(&vid) {
             func.locals.push(retent_emit::Local {
@@ -191,6 +210,42 @@ fn ensure_all_vars_declared(func: &mut retent_emit::SsaFunction) {
                 initial_value: None,
             });
         }
+    }
+
+    // --- Fix B: Remove gotos to undefined labels ---
+    let valid_block_ids: HashSet<u32> = func.blocks.iter().map(|b| b.id).collect();
+    for block in &mut func.blocks {
+        // Remove goto statements to missing blocks
+        block.stmts.retain(|stmt| {
+            // No Statement::Goto in our model — gotos are in terminators
+            true
+        });
+        // Fix terminators pointing to missing blocks
+        match &block.terminator {
+            retent_emit::Terminator::Branch(target) => {
+                if !valid_block_ids.contains(target) {
+                    block.terminator = retent_emit::Terminator::Return;
+                }
+            }
+            retent_emit::Terminator::CondBranch { true_block, false_block, condition } => {
+                let t_ok = valid_block_ids.contains(true_block);
+                let f_ok = valid_block_ids.contains(false_block);
+                if !t_ok && !f_ok {
+                    block.terminator = retent_emit::Terminator::Return;
+                } else if !t_ok {
+                    block.terminator = retent_emit::Terminator::Branch(*false_block);
+                } else if !f_ok {
+                    block.terminator = retent_emit::Terminator::Branch(*true_block);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // --- Fix: Remove 'void' params (void arg in param list doesn't compile) ---
+    // If a param has type Void and there are other params, remove it.
+    if func.params.len() > 1 {
+        func.params.retain(|p| !matches!(p.ty, retent_emit::CType::Void));
     }
 }
 

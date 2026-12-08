@@ -97,6 +97,13 @@ impl<'a> EmitCtx<'a> {
     // -- Top-level emission -------------------------------------------------
 
     fn emit_function(&mut self) {
+        // Standard includes for compilable output.
+        self.line("#include <stdint.h>");
+        self.line("#include <stdlib.h>");
+        self.line("#include <string.h>");
+        self.line("#include <stdio.h>");
+        self.blank();
+        self.emit_extern_declarations();
         self.emit_struct_defs();
         self.emit_signature();
         self.line("{");
@@ -108,6 +115,127 @@ impl<'a> EmitCtx<'a> {
         self.emit_body();
         self.indent -= 1;
         self.line("}");
+    }
+
+    // -- 0. Extern declarations for called functions --------------------------
+
+    fn emit_extern_declarations(&mut self) {
+        let mut call_info: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let own_name = &self.func.name;
+
+        // Collect all call sites and their arg counts.
+        for block in &self.func.blocks {
+            for stmt in &block.stmts {
+                let (name, arg_count) = match stmt {
+                    Statement::Call { target: CallTarget::Direct(name), args, .. } => {
+                        (Some(name.clone()), args.len())
+                    }
+                    Statement::Call { target: CallTarget::Address(addr), args, .. } => {
+                        (Some(format!("sub_{:x}", addr)), args.len())
+                    }
+                    _ => (None, 0),
+                };
+                if let Some(name) = name {
+                    if name != *own_name {
+                        call_info.entry(name).or_default().push(arg_count);
+                    }
+                }
+            }
+        }
+
+        // Emit extern for each called function.
+        let mut any = false;
+        // Functions provided by standard includes — don't redeclare.
+        let stdlib_funcs: std::collections::HashSet<&str> = [
+            "malloc", "calloc", "realloc", "free", "exit", "_exit", "abort", "atoi", "atol",
+            "getenv", "setenv", "qsort", "bsearch", "strtol", "strtoul", "strtod",
+            "strlen", "strcmp", "strncmp", "strcpy", "strncpy", "strcat", "strchr",
+            "strrchr", "strstr", "strdup", "strndup", "memcpy", "memset", "memcmp", "memmove",
+            "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf", "vsprintf",
+            "puts", "fputs", "putchar", "fputc", "getchar", "fgetc", "fgets", "ungetc",
+            "fopen", "fclose", "fread", "fwrite", "fflush", "fseek", "ftell", "rewind",
+            "feof", "ferror", "clearerr", "fileno",
+            "fwrite_unlocked", "fflush_unlocked", "fputs_unlocked", "fread_unlocked",
+            "__overflow", "__underflow",
+            "perror", "strerror", "strerror_r",
+            "isatty", "isprint", "isspace", "isdigit", "isalpha", "isalnum", "toupper", "tolower",
+            "open", "close", "read", "write", "lseek", "stat", "fstat", "lstat",
+            "opendir", "closedir", "readdir",
+            "signal", "raise", "sigaction", "sigprocmask",
+            "time", "localtime", "localtime_r", "strftime", "mktime",
+        ].into_iter().collect();
+
+        for (name, counts) in &call_info {
+            if stdlib_funcs.contains(name.as_str()) { continue; }
+            let min = counts.iter().copied().min().unwrap_or(0);
+            let max = counts.iter().copied().max().unwrap_or(0);
+            if min == max {
+                // Consistent arg count — emit fixed params.
+                let params: Vec<String> = (0..max).map(|_| "uint64_t".to_string()).collect();
+                let param_str = if params.is_empty() { "void".to_string() } else { params.join(", ") };
+                self.line(&format!("extern uint64_t {}({});", name, param_str));
+            } else {
+                // Varying arg count — emit variadic.
+                let params: Vec<String> = (0..min).map(|_| "uint64_t".to_string()).collect();
+                let param_str = if params.is_empty() { "...".to_string() } else { format!("{}, ...", params.join(", ")) };
+                self.line(&format!("extern uint64_t {}({});", name, param_str));
+            }
+            any = true;
+        }
+
+        // Emit extern for global symbols used as Expr::Raw.
+        let mut globals = std::collections::HashSet::new();
+        for block in &self.func.blocks {
+            for stmt in &block.stmts {
+                self.collect_raw_globals(stmt, &mut globals);
+            }
+        }
+        // Skip globals from standard headers.
+        let skip_globals: std::collections::HashSet<&str> = [
+            "stdout", "stderr", "stdin", "errno", "optarg", "optind", "opterr", "optopt",
+            "environ", "program_invocation_name", "program_invocation_short_name",
+            "__progname", "__progname_full",
+        ].into_iter().collect();
+        for name in &globals {
+            if !skip_globals.contains(name.as_str()) && !stdlib_funcs.contains(name.as_str()) {
+                self.line(&format!("extern uint64_t {};", name));
+                any = true;
+            }
+        }
+
+        if any { self.blank(); }
+    }
+
+    fn collect_raw_globals(&self, stmt: &Statement, globals: &mut std::collections::HashSet<String>) {
+        match stmt {
+            Statement::Assign { expr, .. } => self.collect_raw_globals_expr(expr, globals),
+            Statement::Store { addr, value, .. } => {
+                self.collect_raw_globals_expr(addr, globals);
+                self.collect_raw_globals_expr(value, globals);
+            }
+            Statement::Call { args, .. } => {
+                for a in args { self.collect_raw_globals_expr(a, globals); }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_raw_globals_expr(&self, expr: &Expr, globals: &mut std::collections::HashSet<String>) {
+        match expr {
+            Expr::Raw(s) => {
+                // Global names like "stdout", "stderr" — not strings, not numbers.
+                if !s.starts_with('"') && !s.starts_with('0') && s.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    globals.insert(s.clone());
+                }
+            }
+            Expr::BinOp { lhs, rhs, .. } => {
+                self.collect_raw_globals_expr(lhs, globals);
+                self.collect_raw_globals_expr(rhs, globals);
+            }
+            Expr::UnOp { operand, .. } => self.collect_raw_globals_expr(operand, globals),
+            Expr::Load { addr, .. } => self.collect_raw_globals_expr(addr, globals),
+            _ => {}
+        }
     }
 
     // -- 1. Struct definitions ----------------------------------------------
@@ -185,15 +313,52 @@ impl<'a> EmitCtx<'a> {
             return;
         }
 
-        // Fall back to flat blocks for large functions to avoid stack overflow
-        // in recursive region emission. The structurer creates deeply nested
-        // Region trees that overflow even a 64MB stack on 200+ block functions.
-        if self.func.blocks.len() > 100 {
+        // The structurer uses iterative DFS and iterative goto reduction.
+        // Fall back to flat blocks only for very large functions where
+        // structuring time would dominate.
+        if self.func.blocks.len() > 200 {
             self.emit_flat_blocks();
         } else {
             let regions = structure_cfg(self.func);
             let regions = reduce_gotos(regions);
             self.emit_regions(&regions);
+        }
+        // Fix undefined labels: scan output for goto LN; and ensure LN: exists.
+        self.fix_undefined_labels();
+    }
+
+    fn fix_undefined_labels(&mut self) {
+        use std::collections::HashSet;
+        // Collect all "goto LN;" references and all "LN:" definitions.
+        let mut gotos: HashSet<String> = HashSet::new();
+        let mut labels: HashSet<String> = HashSet::new();
+        for line in self.output.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("goto ") {
+                if let Some(label) = rest.strip_suffix(';') {
+                    gotos.insert(label.trim().to_string());
+                }
+            }
+            // Also catch "if (...) goto LN; else goto LM;"
+            for part in trimmed.split("goto ") {
+                if let Some(label) = part.split(';').next() {
+                    let label = label.trim().strip_suffix(" else").unwrap_or(label.trim());
+                    if label.starts_with('L') && label[1..].chars().all(|c| c.is_ascii_digit()) {
+                        gotos.insert(label.to_string());
+                    }
+                }
+            }
+            if trimmed.ends_with(':') && trimmed.starts_with('L') {
+                let label = trimmed.strip_suffix(':').unwrap();
+                labels.insert(label.to_string());
+            }
+        }
+        // For any goto without a label, replace "goto LN;" with "/* goto LN; */"
+        let missing: Vec<String> = gotos.difference(&labels).cloned().collect();
+        for label in &missing {
+            let goto_str = format!("goto {};", label);
+            let comment = format!("/* goto {} (removed) */;", label);
+            self.output = self.output.replace(&goto_str, &comment);
         }
     }
 

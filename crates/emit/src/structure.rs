@@ -13,7 +13,7 @@
 //! 3. Detect diamond and multi-block if/else patterns.
 //! 4. Goto reduction pass on the resulting region tree.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use retent_types::BlockId;
 
@@ -100,13 +100,15 @@ pub fn reduce_gotos(regions: Vec<Region>) -> Vec<Region> {
         result = pass_simplify_if_goto_fallthrough(result);
         result = pass_condition_inversion(result);
         result = pass_remove_trailing_goto_in_if(result);
+        result = pass_remove_orphaned_labels(result);
         result = pass_recurse_reduce(result);
         let after_len = count_gotos(&result);
         if after_len >= before_len {
             break;
         }
     }
-    result
+    // Final cleanup of orphaned labels.
+    pass_remove_orphaned_labels(result)
 }
 
 struct StructureCtx<'a> {
@@ -317,137 +319,6 @@ impl<'a> StructureCtx<'a> {
             }
         }
         body
-    }
-
-    // -- Merge point finding ---------------------------------------------------
-
-    /// Find the merge point (convergence point) of two branch targets.
-    ///
-    /// Strategy: find the first block in RPO order that is reachable from
-    /// both `a` and `b`. This is the actual control-flow merge point.
-    /// Falls back to the nearest common dominator if BFS is inconclusive.
-    fn find_merge_point(&self, a: BlockId, b: BlockId) -> Option<BlockId> {
-        let n = self.func.blocks.len();
-        if a as usize >= n || b as usize >= n {
-            return None;
-        }
-
-        // Collect blocks reachable from a (bounded BFS, capped at 100 blocks).
-        let reachable_a = self.bounded_reachable(a, 100);
-        let reachable_b = self.bounded_reachable(b, 100);
-
-        // Find common blocks, pick the one with the smallest RPO position.
-        let mut best: Option<BlockId> = None;
-        let mut best_pos = NO_POS;
-        for &block in &reachable_a {
-            if block != a && block != b && reachable_b.contains(&block) {
-                let pos = self.rpo_pos.get(block as usize).copied().unwrap_or(NO_POS);
-                if pos < best_pos {
-                    best = Some(block);
-                    best_pos = pos;
-                }
-            }
-        }
-
-        // The merge must come after both arms in RPO.
-        if let Some(merge) = best {
-            let a_pos = self.rpo_pos.get(a as usize).copied().unwrap_or(NO_POS);
-            let b_pos = self.rpo_pos.get(b as usize).copied().unwrap_or(NO_POS);
-            let merge_pos = self.rpo_pos.get(merge as usize).copied().unwrap_or(NO_POS);
-            if merge_pos > a_pos && merge_pos > b_pos {
-                return Some(merge);
-            }
-        }
-
-        None
-    }
-
-    /// BFS from `start`, collecting up to `limit` reachable blocks.
-    fn bounded_reachable(&self, start: BlockId, limit: usize) -> HashSet<BlockId> {
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(start);
-        visited.insert(start);
-        while let Some(block) = queue.pop_front() {
-            if visited.len() >= limit {
-                break;
-            }
-            let idx = block as usize;
-            if idx >= self.func.blocks.len() {
-                continue;
-            }
-            for succ in Self::succ_ids(&self.func.blocks[idx]) {
-                if visited.insert(succ) {
-                    queue.push_back(succ);
-                }
-            }
-        }
-        visited
-    }
-
-    /// Check if `start` can reach `target` without going through `avoid`.
-    fn reaches_without(&self, start: BlockId, target: BlockId, avoid: BlockId) -> bool {
-        if start == target {
-            return true;
-        }
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(start);
-        visited.insert(start);
-        while let Some(block) = queue.pop_front() {
-            let idx = block as usize;
-            if idx >= self.func.blocks.len() {
-                continue;
-            }
-            for succ in Self::succ_ids(&self.func.blocks[idx]) {
-                if succ == target {
-                    return true;
-                }
-                if succ != avoid && visited.insert(succ) {
-                    queue.push_back(succ);
-                }
-            }
-        }
-        false
-    }
-
-    /// Collect all blocks reachable from `start` up to (but not including)
-    /// `merge_point`, sorted by RPO.
-    ///
-    /// Only collects blocks that appear between `start` and `merge_point`
-    /// in RPO order to prevent collecting blocks beyond the merge.
-    fn collect_arm_blocks(&self, start: BlockId, merge_point: BlockId) -> Vec<BlockId> {
-        let start_pos = self.rpo_pos.get(start as usize).copied().unwrap_or(NO_POS);
-        let merge_pos = self.rpo_pos.get(merge_point as usize).copied().unwrap_or(NO_POS);
-
-        let mut blocks = Vec::new();
-        let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(start);
-        visited.insert(start);
-        while let Some(block) = queue.pop_front() {
-            if block == merge_point {
-                continue;
-            }
-            let block_pos = self.rpo_pos.get(block as usize).copied().unwrap_or(NO_POS);
-            // Only include blocks between start and merge in RPO.
-            if block_pos < start_pos || block_pos >= merge_pos {
-                continue;
-            }
-            blocks.push(block);
-            let idx = block as usize;
-            if idx >= self.func.blocks.len() {
-                continue;
-            }
-            for succ in Self::succ_ids(&self.func.blocks[idx]) {
-                let succ_pos = self.rpo_pos.get(succ as usize).copied().unwrap_or(NO_POS);
-                if succ != merge_point && succ_pos < merge_pos && visited.insert(succ) {
-                    queue.push_back(succ);
-                }
-            }
-        }
-        blocks.sort_by_key(|&b| self.rpo_pos.get(b as usize).copied().unwrap_or(NO_POS));
-        blocks
     }
 
     // -- Build the region tree ------------------------------------------------
@@ -801,25 +672,6 @@ fn count_gotos(regions: &[Region]) -> usize {
     count
 }
 
-/// Count how many times a label is referenced by gotos in the tree.
-fn count_goto_refs(regions: &[Region], target: BlockId) -> usize {
-    let mut count = 0;
-    for region in regions {
-        match region {
-            Region::Goto(id) if *id == target => count += 1,
-            Region::Seq(inner) => count += count_goto_refs(inner, target),
-            Region::IfThenElse { then_body, else_body, .. } => {
-                count += count_goto_refs(then_body, target);
-                count += count_goto_refs(else_body, target);
-            }
-            Region::WhileLoop { body, .. } => count += count_goto_refs(body, target),
-            Region::DoWhile { body, .. } => count += count_goto_refs(body, target),
-            _ => {}
-        }
-    }
-    count
-}
-
 /// Pass 1: Remove `goto L; L:` -- goto immediately followed by its own label.
 fn pass_remove_goto_to_next(regions: Vec<Region>) -> Vec<Region> {
     let mut result = Vec::with_capacity(regions.len());
@@ -945,6 +797,7 @@ fn pass_condition_inversion(regions: Vec<Region>) -> Vec<Region> {
 
 /// Try to invert the if-goto at position `i` in the region list.
 /// Returns the replacement regions and the index to skip to.
+/// Labels are NEVER removed here -- the orphaned label pass handles cleanup.
 fn try_invert_at(regions: &[Region], i: usize) -> Option<(Vec<Region>, usize)> {
     if let Region::IfThenElse { condition, then_body, else_body } = &regions[i] {
         // Pattern: if (c) { goto L; } with empty else
@@ -953,22 +806,14 @@ fn try_invert_at(regions: &[Region], i: usize) -> Option<(Vec<Region>, usize)> {
                 if let Some(label_pos) = find_label_pos(regions, i + 1, *target) {
                     let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
                     if !contains_goto_to(&between, *target) {
-                        let refs = count_goto_refs(regions, *target);
-                        let keep_label = refs > 1;
-
-                        let mut replacement = vec![Region::IfThenElse {
+                        let replacement = vec![Region::IfThenElse {
                             condition: negate_expr(condition),
                             then_body: between,
                             else_body: vec![],
                         }];
 
-                        let skip_to = if keep_label {
-                            label_pos
-                        } else {
-                            label_pos + 1
-                        };
-
-                        return Some((replacement, skip_to));
+                        // Always keep the label; orphaned label pass cleans up later.
+                        return Some((replacement, label_pos));
                     }
                 }
             }
@@ -980,22 +825,13 @@ fn try_invert_at(regions: &[Region], i: usize) -> Option<(Vec<Region>, usize)> {
                 if let Some(label_pos) = find_label_pos(regions, i + 1, *target) {
                     let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
                     if !contains_goto_to(&between, *target) {
-                        let refs = count_goto_refs(regions, *target);
-                        let keep_label = refs > 1;
-
                         let replacement = vec![Region::IfThenElse {
                             condition: condition.clone(),
                             then_body: between,
                             else_body: vec![],
                         }];
 
-                        let skip_to = if keep_label {
-                            label_pos
-                        } else {
-                            label_pos + 1
-                        };
-
-                        return Some((replacement, skip_to));
+                        return Some((replacement, label_pos));
                     }
                 }
             }
@@ -1078,6 +914,56 @@ fn strip_trailing_goto(body: &[Region], targets: &HashSet<BlockId>) -> Vec<Regio
             body.to_vec()
         }
         _ => body.to_vec(),
+    }
+}
+
+/// Remove labels that have no matching goto anywhere in the tree.
+fn pass_remove_orphaned_labels(regions: Vec<Region>) -> Vec<Region> {
+    // Collect all goto targets in the entire tree.
+    let mut goto_targets = HashSet::new();
+    collect_all_goto_targets(&regions, &mut goto_targets);
+
+    regions.into_iter().filter_map(|region| match region {
+        Region::Label(id) if !goto_targets.contains(&id) => None,
+        Region::IfThenElse { condition, then_body, else_body } => {
+            Some(Region::IfThenElse {
+                condition,
+                then_body: pass_remove_orphaned_labels(then_body),
+                else_body: pass_remove_orphaned_labels(else_body),
+            })
+        }
+        Region::WhileLoop { condition, body } => {
+            Some(Region::WhileLoop {
+                condition,
+                body: pass_remove_orphaned_labels(body),
+            })
+        }
+        Region::DoWhile { body, condition } => {
+            Some(Region::DoWhile {
+                body: pass_remove_orphaned_labels(body),
+                condition,
+            })
+        }
+        Region::Seq(inner) => Some(Region::Seq(pass_remove_orphaned_labels(inner))),
+        other => Some(other),
+    }).collect()
+}
+
+/// Collect all goto target IDs in a region tree.
+fn collect_all_goto_targets(regions: &[Region], targets: &mut HashSet<BlockId>) {
+    for region in regions {
+        match region {
+            Region::Goto(id) => { targets.insert(*id); }
+            Region::Seq(inner) => collect_all_goto_targets(inner, targets),
+            Region::IfThenElse { then_body, else_body, .. } => {
+                collect_all_goto_targets(then_body, targets);
+                collect_all_goto_targets(else_body, targets);
+            }
+            Region::WhileLoop { body, .. } | Region::DoWhile { body, .. } => {
+                collect_all_goto_targets(body, targets);
+            }
+            _ => {}
+        }
     }
 }
 
