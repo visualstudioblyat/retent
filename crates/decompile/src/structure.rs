@@ -413,7 +413,7 @@ impl IntervalStructurer {
         // Classify loop type based on the header's successors.
         if succs.len() == 2 {
             // Header has a conditional branch: while-loop candidate.
-            let (in_body, out_of_body): (Vec<_>, Vec<_>) = succs
+            let (in_body, out_of_body): (Vec<&BlockId>, Vec<&BlockId>) = succs
                 .iter()
                 .partition(|s| body.contains(s));
 

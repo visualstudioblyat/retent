@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use retent_ir::{Effect, FunctionIr, Opcode};
 use retent_types::{Address, ValueId};
 
-use crate::function::{CType, Expr, BinOp};
+use crate::function::{CType, Expr};
 
 // ---------------------------------------------------------------------------
 // Calling conventions

@@ -457,10 +457,14 @@ impl TypeRecovery {
 
     /// Enqueue all uses of a value.
     fn enqueue_uses(&mut self, value_id: ValueId) {
-        if let Some(uses) = self.graph.uses.get(&value_id) {
-            for u in uses {
-                self.enqueue(u.effect_id);
-            }
+        let use_ids: Vec<ValueId> = self
+            .graph
+            .uses
+            .get(&value_id)
+            .map(|uses| uses.iter().map(|u| u.effect_id).collect())
+            .unwrap_or_default();
+        for id in use_ids {
+            self.enqueue(id);
         }
     }
 
@@ -555,10 +559,14 @@ impl TypeRecovery {
         };
 
         // Forward propagation: propagate to uses.
-        if let Some(uses) = self.graph.uses.get(&value_id).cloned() {
-            for u in &uses {
-                self.propagate_to_use(value_id, &ty, u);
-            }
+        let uses: Vec<ValueUse> = self
+            .graph
+            .uses
+            .get(&value_id)
+            .cloned()
+            .unwrap_or_default();
+        for u in &uses {
+            self.propagate_to_use(value_id, &ty, u);
         }
 
         // Backward propagation: propagate to defining effect's operands.

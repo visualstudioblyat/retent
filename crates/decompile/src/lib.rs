@@ -1,1 +1,743 @@
-//!Decompilation pipeline — type recovery, structuring
+//! Decompilation pipeline -- type recovery, structuring, call analysis.
+//!
+//! This crate sits between SSA construction (`retent-ssa`) and C emission
+//! (`retent-emit`). It takes the raw SSA output and produces a
+//! `DecompiledFunction` ready for the emitter.
+//!
+//! Pipeline stages:
+//! 1. Call analysis: resolve call targets, map arguments via calling convention
+//! 2. Type recovery: infer C types via worklist propagation
+//! 3. Control flow structuring: convert flat CFG to if/else/while/for
+//! 4. Function assembly: build the DecompiledFunction from the above
+//!
+//! Each stage is independently testable and can be run in isolation.
+//! The pipeline orchestrator in this module chains them together.
+
+pub mod calls;
+pub mod function;
+pub mod structure;
+pub mod types;
+
+use std::collections::HashMap;
+
+use retent_ir::{Effect, FunctionIr, Opcode};
+use retent_ssa::builder::SsaOutput;
+use retent_types::{Address, ValueId, Variable};
+
+use crate::calls::{CallAnalyzer, CallSite};
+use crate::function::*;
+use crate::types::{TypeRecovery, TypeRecoveryConfig, TypeRecoveryResult};
+
+// ---------------------------------------------------------------------------
+// Pipeline configuration
+// ---------------------------------------------------------------------------
+
+/// Configuration for the decompilation pipeline.
+#[derive(Debug, Clone)]
+pub struct DecompileConfig {
+    /// Architecture name (for calling convention selection).
+    pub arch: String,
+    /// Whether to run type recovery.
+    pub run_type_recovery: bool,
+    /// Whether to run control flow structuring.
+    pub run_structuring: bool,
+    /// Type recovery configuration.
+    pub type_config: TypeRecoveryConfig,
+    /// Function name (from symbols, or generated from address).
+    pub function_name: Option<String>,
+}
+
+impl Default for DecompileConfig {
+    fn default() -> Self {
+        Self {
+            arch: "x86_64".to_owned(),
+            run_type_recovery: true,
+            run_structuring: true,
+            type_config: TypeRecoveryConfig::default(),
+            function_name: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline context
+// ---------------------------------------------------------------------------
+
+/// Context for a single function's decompilation.
+struct PipelineCtx<'a> {
+    ir: &'a FunctionIr,
+    ssa: &'a SsaOutput,
+    config: &'a DecompileConfig,
+    /// Map from ValueId to the effect that defines it.
+    value_defs: HashMap<ValueId, Effect>,
+    /// Call analysis results.
+    call_sites: Vec<CallSite>,
+    /// Type recovery results.
+    type_result: Option<TypeRecoveryResult>,
+}
+
+// ---------------------------------------------------------------------------
+// Main entry point
+// ---------------------------------------------------------------------------
+
+/// Decompile a function from IR and SSA output.
+///
+/// This is the main entry point for the decompile crate. It runs the
+/// full pipeline and returns a `DecompiledFunction` ready for emission.
+///
+/// `symbol_lookup` resolves an address to a function/symbol name.
+/// Pass `|_| None` if no symbol table is available.
+pub fn decompile(
+    ir: &FunctionIr,
+    ssa: &SsaOutput,
+    config: &DecompileConfig,
+    symbol_lookup: &dyn Fn(Address) -> Option<String>,
+) -> DecompiledFunction {
+    let mut ctx = PipelineCtx {
+        ir,
+        ssa,
+        config,
+        value_defs: build_value_defs(ir),
+        call_sites: Vec::new(),
+        type_result: None,
+    };
+
+    // Stage 1: Call analysis.
+    let convention = calls::default_convention(&config.arch);
+    let mut call_analyzer = CallAnalyzer::new(convention);
+    ctx.call_sites = call_analyzer.analyze(ir, symbol_lookup);
+
+    // Stage 2: Type recovery.
+    if config.run_type_recovery {
+        let mut recovery = TypeRecovery::new(ir, &config.type_config);
+        ctx.type_result = Some(recovery.solve(ir, &config.type_config, symbol_lookup));
+    }
+
+    // Stage 3: Build the function.
+    build_function(&ctx, symbol_lookup)
+}
+
+// ---------------------------------------------------------------------------
+// Function building
+// ---------------------------------------------------------------------------
+
+/// Build the DecompiledFunction from the pipeline results.
+fn build_function(
+    ctx: &PipelineCtx,
+    _symbol_lookup: &dyn Fn(Address) -> Option<String>,
+) -> DecompiledFunction {
+    let name = ctx
+        .config
+        .function_name
+        .clone()
+        .unwrap_or_else(|| format!("sub_{:x}", ctx.ir.entry));
+
+    // Build parameters from the calling convention.
+    let convention = calls::default_convention(&ctx.config.arch);
+    let param_count = calls::estimate_param_count(ctx.ir, convention);
+    let (params, param_meta) = build_params(param_count, convention, ctx);
+
+    // Build local variables from SSA variables (stack slots + registers).
+    let (locals, local_meta) = build_locals(ctx);
+
+    // Build the return type.
+    let return_type = infer_return_type(ctx);
+
+    // Build basic blocks with high-level statements.
+    let blocks = build_blocks(ctx);
+
+    // Build struct definitions.
+    let structs = Vec::new(); // Struct recovery is a later pass.
+
+    let inner = SsaFunction {
+        name,
+        entry: ctx.ir.entry,
+        return_type,
+        params,
+        locals,
+        blocks,
+        structs,
+    };
+
+    DecompiledFunction {
+        inner,
+        param_meta,
+        local_meta,
+    }
+}
+
+/// Build parameters from the calling convention and argument count.
+fn build_params(
+    param_count: u32,
+    convention: &calls::CallingConvention,
+    ctx: &PipelineCtx,
+) -> (Vec<Param>, Vec<ParamMeta>) {
+    let mut params = Vec::new();
+    let mut meta = Vec::new();
+
+    for slot in 0..param_count {
+        // Map slot to register name.
+        let _reg = convention
+            .int_arg_regs
+            .get(slot as usize)
+            .unwrap_or(&"?");
+
+        // Look up the type from type recovery.
+        let ty = lookup_arg_type(ctx, slot);
+
+        // The var_id for this parameter: Arg effects encode the slot
+        // in operands[0]. Find the matching Arg effect.
+        let var_id = find_arg_value(ctx.ir, slot + 1); // +1 because slot 0 is frame pointer
+
+        let param = Param {
+            name: String::new(), // Auto-named as arg0, arg1, ...
+            ty,
+            var_id,
+        };
+        let pmeta = ParamMeta {
+            slot,
+            confidence: TypeConfidence::Convention,
+        };
+        params.push(param);
+        meta.push(pmeta);
+    }
+
+    (params, meta)
+}
+
+/// Find the ValueId of an Arg effect with the given argument number.
+fn find_arg_value(ir: &FunctionIr, arg_num: u32) -> Option<u32> {
+    for block in &ir.blocks {
+        for eff in &block.effects {
+            if eff.opcode == Opcode::Arg && eff.operands[0] == arg_num {
+                return Some(eff.result);
+            }
+        }
+    }
+    None
+}
+
+/// Look up the inferred type of an argument from type recovery.
+fn lookup_arg_type(ctx: &PipelineCtx, slot: u32) -> CType {
+    // Find the Arg effect for this slot.
+    let arg_num = slot + 1; // slot 0 is frame pointer
+    if let Some(var_id) = find_arg_value(ctx.ir, arg_num) {
+        if let Some(ref result) = ctx.type_result {
+            if let Some(info) = result.types.get(&var_id) {
+                return info.ty.clone();
+            }
+        }
+    }
+    CType::Unknown(64) // Default for 64-bit arguments.
+}
+
+/// Build local variables from SSA variables.
+fn build_locals(ctx: &PipelineCtx) -> (Vec<Local>, Vec<LocalMeta>) {
+    let mut locals = Vec::new();
+    let mut meta = Vec::new();
+
+    for (var_id, var) in ctx.ssa.variables.iter().enumerate() {
+        match var {
+            Variable::StackSlot { offset, width_bytes } => {
+                let ty = infer_local_type(ctx, var_id as u32, *width_bytes);
+                let local = Local {
+                    id: var_id as u32,
+                    name: None,
+                    ty,
+                    source: LocalSource::StackSlot {
+                        offset: *offset,
+                        width: *width_bytes,
+                    },
+                    initial_value: None,
+                };
+                let lmeta = LocalMeta {
+                    confidence: TypeConfidence::Default,
+                    from_phi: false,
+                };
+                locals.push(local);
+                meta.push(lmeta);
+            }
+            Variable::Register { root } => {
+                // Skip the frame pointer and other ABI registers.
+                let ty = CType::Unknown(64);
+                let local = Local {
+                    id: var_id as u32,
+                    name: None,
+                    ty,
+                    source: LocalSource::Register { root: root.clone() },
+                    initial_value: None,
+                };
+                let lmeta = LocalMeta {
+                    confidence: TypeConfidence::Default,
+                    from_phi: false,
+                };
+                locals.push(local);
+                meta.push(lmeta);
+            }
+            Variable::Memory
+            | Variable::Flags
+            | Variable::Nzcv
+            | Variable::SegmentBase { .. }
+            | Variable::DirectionFlag => {
+                // These are not user-visible locals.
+            }
+        }
+    }
+
+    (locals, meta)
+}
+
+/// Infer the type of a local variable from type recovery or width.
+fn infer_local_type(ctx: &PipelineCtx, var_id: u32, width_bytes: u16) -> CType {
+    // Try type recovery first.
+    if let Some(ref result) = ctx.type_result {
+        if let Some(info) = result.types.get(&var_id) {
+            if !matches!(info.ty, CType::Unknown(_)) {
+                return info.ty.clone();
+            }
+        }
+    }
+    // Fall back to width-based type.
+    CType::from_width(width_bytes * 8)
+}
+
+/// Infer the return type from Return effects and type recovery.
+fn infer_return_type(ctx: &PipelineCtx) -> CType {
+    // Look for Return effects and check if they have a value.
+    let mut has_return_value = false;
+    let mut return_value_id = None;
+
+    for block in &ctx.ir.blocks {
+        for eff in &block.effects {
+            if eff.opcode == Opcode::Return {
+                // If the return effect references a value (operands[0] != 0
+                // or the effect has a non-zero width), there's a return value.
+                if eff.operands[0] != 0 || eff.width > 0 {
+                    has_return_value = true;
+                    return_value_id = Some(eff.operands[0]);
+                }
+            }
+        }
+    }
+
+    if !has_return_value {
+        return CType::Void;
+    }
+
+    // Try type recovery.
+    if let Some(value_id) = return_value_id {
+        if let Some(ref result) = ctx.type_result {
+            if let Some(info) = result.types.get(&value_id) {
+                if !matches!(info.ty, CType::Unknown(_)) {
+                    return info.ty.clone();
+                }
+            }
+        }
+    }
+
+    // Default: int (most common for functions that return a value).
+    CType::I32
+}
+
+/// Build basic blocks with high-level statements.
+fn build_blocks(ctx: &PipelineCtx) -> Vec<SsaBlock> {
+    let mut blocks = Vec::new();
+
+    for (block_idx, block) in ctx.ir.blocks.iter().enumerate() {
+        let stmts = build_block_statements(ctx, block, block_idx);
+        let terminator = build_terminator(ctx, block);
+
+        blocks.push(SsaBlock {
+            id: block.id,
+            stmts,
+            terminator,
+        });
+    }
+
+    blocks
+}
+
+/// Build statements for a single block.
+fn build_block_statements(
+    ctx: &PipelineCtx,
+    block: &retent_ir::Block,
+    _block_idx: usize,
+) -> Vec<Statement> {
+    let mut stmts = Vec::new();
+
+    // Add phi node assignments.
+    if (block.id as usize) < ctx.ssa.phis.len() {
+        for phi in &ctx.ssa.phis[block.id as usize] {
+            // Phi nodes become assignments from the appropriate predecessor.
+            // For now, emit as a comment showing the phi.
+            stmts.push(Statement::Comment(format!(
+                "phi v{} = [{}]",
+                phi.result,
+                phi.operands
+                    .iter()
+                    .map(|(pred, val)| format!("B{}:v{}", pred, val))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )));
+        }
+    }
+
+    for eff in &block.effects {
+        match eff.opcode {
+            // Skip control flow -- handled by terminators.
+            Opcode::Branch | Opcode::CondBranch | Opcode::Return | Opcode::Unreachable => {}
+
+            // Phi nodes are handled above.
+            Opcode::Phi => {}
+
+            // Arguments: not emitted as statements (they are parameters).
+            Opcode::Arg => {}
+
+            // Constants: only emit if used (dead code elimination should
+            // have removed unused constants, but be safe).
+            Opcode::Const => {}
+
+            // Calls: emit as function call statements.
+            Opcode::Call => {
+                let site = ctx
+                    .call_sites
+                    .iter()
+                    .find(|s| s.call_id == eff.result);
+
+                if let Some(site) = site {
+                    let (target, args) = calls::call_site_to_expr(site);
+                    let result = site.return_info.as_ref().map(|r| r.value);
+                    stmts.push(Statement::Call {
+                        result,
+                        target,
+                        args,
+                    });
+                } else {
+                    // Fallback: emit raw call.
+                    stmts.push(Statement::Call {
+                        result: Some(eff.result),
+                        target: CallTarget::Address(eff.operands[0] as u64),
+                        args: Vec::new(),
+                    });
+                }
+            }
+
+            // Load: emit as an assignment from a memory read.
+            Opcode::Load => {
+                let addr_expr = value_to_expr(ctx, eff.operands[0]);
+                let load_expr = Expr::Load {
+                    addr: Box::new(addr_expr),
+                    width: eff.width,
+                };
+                stmts.push(Statement::Assign {
+                    dst: eff.result,
+                    expr: load_expr,
+                });
+            }
+
+            // Store: emit as a memory write.
+            Opcode::Store => {
+                let addr_expr = value_to_expr(ctx, eff.operands[0]);
+                let value_expr = value_to_expr(ctx, eff.operands[1]);
+                stmts.push(Statement::Store {
+                    addr: addr_expr,
+                    value: value_expr,
+                    width: eff.width,
+                });
+            }
+
+            // Arithmetic and bitwise: emit as assignments.
+            Opcode::Add | Opcode::Sub | Opcode::Mul | Opcode::DivU
+            | Opcode::DivS | Opcode::RemU | Opcode::RemS
+            | Opcode::And | Opcode::Or | Opcode::Xor
+            | Opcode::Shl | Opcode::ShrU | Opcode::ShrS
+            | Opcode::Rol | Opcode::Ror => {
+                let lhs = value_to_expr(ctx, eff.operands[0]);
+                let rhs = value_to_expr(ctx, eff.operands[1]);
+                let op = opcode_to_binop(eff.opcode);
+                let expr = Expr::BinOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+                stmts.push(Statement::Assign {
+                    dst: eff.result,
+                    expr,
+                });
+            }
+
+            // Comparisons: emit as assignments.
+            Opcode::CmpEq | Opcode::CmpNe | Opcode::CmpLtU
+            | Opcode::CmpLtS | Opcode::CmpLeU | Opcode::CmpLeS => {
+                let lhs = value_to_expr(ctx, eff.operands[0]);
+                let rhs = value_to_expr(ctx, eff.operands[1]);
+                let op = opcode_to_binop(eff.opcode);
+                let expr = Expr::BinOp {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                };
+                stmts.push(Statement::Assign {
+                    dst: eff.result,
+                    expr,
+                });
+            }
+
+            // Extensions: emit as casts.
+            Opcode::Extend | Opcode::ZeroExtend | Opcode::SignExtend
+            | Opcode::Truncate => {
+                let inner = value_to_expr(ctx, eff.operands[0]);
+                let ty = CType::from_width(eff.width);
+                stmts.push(Statement::Assign {
+                    dst: eff.result,
+                    expr: Expr::Cast {
+                        ty,
+                        expr: Box::new(inner),
+                    },
+                });
+            }
+
+            // Undefined and opaque: emit as a comment.
+            Opcode::Undefined => {
+                stmts.push(Statement::Comment(format!(
+                    "v{} = undefined",
+                    eff.result
+                )));
+            }
+            Opcode::Opaque => {
+                stmts.push(Statement::Comment(format!(
+                    "v{} = opaque(v{}, v{})",
+                    eff.result, eff.operands[0], eff.operands[1]
+                )));
+            }
+        }
+    }
+
+    stmts
+}
+
+/// Build the terminator for a block.
+fn build_terminator(ctx: &PipelineCtx, block: &retent_ir::Block) -> Terminator {
+    // Find the last control flow effect.
+    for eff in block.effects.iter().rev() {
+        match eff.opcode {
+            Opcode::Branch => {
+                // The target block is in the successors list.
+                if let Some(&target) = block.successors.first() {
+                    return Terminator::Branch(target);
+                }
+                return Terminator::Unreachable;
+            }
+            Opcode::CondBranch => {
+                let condition = value_to_expr(ctx, eff.operands[0]);
+                if block.successors.len() >= 2 {
+                    return Terminator::CondBranch {
+                        condition,
+                        true_block: block.successors[0],
+                        false_block: block.successors[1],
+                    };
+                }
+                return Terminator::Unreachable;
+            }
+            Opcode::Return => {
+                return Terminator::Return;
+            }
+            Opcode::Unreachable => {
+                return Terminator::Unreachable;
+            }
+            _ => continue,
+        }
+    }
+
+    // No terminator found -- if there's a single successor, it's an implicit branch.
+    if let Some(&target) = block.successors.first() {
+        Terminator::Branch(target)
+    } else {
+        Terminator::Return
+    }
+}
+
+/// Convert a ValueId to an expression.
+fn value_to_expr(ctx: &PipelineCtx, value_id: ValueId) -> Expr {
+    // Check if this value was renamed by SSA construction.
+    let resolved = ctx.ssa.renamed.get(&value_id).copied().unwrap_or(value_id);
+
+    // Look up the defining effect.
+    if let Some(eff) = ctx.value_defs.get(&resolved) {
+        if eff.opcode == Opcode::Const {
+            let val = extract_const_u64(eff);
+            return Expr::Const(val, eff.width);
+        }
+    }
+
+    Expr::Var(resolved)
+}
+
+/// Map an IR opcode to a binary operator.
+fn opcode_to_binop(opcode: Opcode) -> BinOp {
+    match opcode {
+        Opcode::Add => BinOp::Add,
+        Opcode::Sub => BinOp::Sub,
+        Opcode::Mul => BinOp::Mul,
+        Opcode::DivU => BinOp::DivU,
+        Opcode::DivS => BinOp::DivS,
+        Opcode::RemU => BinOp::RemU,
+        Opcode::RemS => BinOp::RemS,
+        Opcode::And => BinOp::And,
+        Opcode::Or => BinOp::Or,
+        Opcode::Xor => BinOp::Xor,
+        Opcode::Shl => BinOp::Shl,
+        Opcode::ShrU => BinOp::ShrU,
+        Opcode::ShrS => BinOp::ShrS,
+        Opcode::Rol => BinOp::Or,  // Fallback: rotate not in C.
+        Opcode::Ror => BinOp::Or,  // Fallback: rotate not in C.
+        Opcode::CmpEq => BinOp::CmpEq,
+        Opcode::CmpNe => BinOp::CmpNe,
+        Opcode::CmpLtU => BinOp::CmpLtU,
+        Opcode::CmpLtS => BinOp::CmpLtS,
+        Opcode::CmpLeU => BinOp::CmpLeU,
+        Opcode::CmpLeS => BinOp::CmpLeS,
+        _ => BinOp::Add, // Should not happen.
+    }
+}
+
+/// Build a map from ValueId to its defining Effect.
+fn build_value_defs(ir: &FunctionIr) -> HashMap<ValueId, Effect> {
+    let mut map = HashMap::new();
+    for block in &ir.blocks {
+        for eff in &block.effects {
+            map.insert(eff.result, *eff);
+        }
+    }
+    map
+}
+
+/// Extract a u64 from a Const effect.
+fn extract_const_u64(eff: &Effect) -> u64 {
+    let low = eff.operands[0] as u64;
+    let high = eff.operands[1] as u64;
+    high << 32 | low
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retent_ir::{Block, Effect, FunctionIr, Opcode};
+    use retent_ssa::StackLayout;
+
+    fn make_simple_ir() -> FunctionIr {
+        FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    Effect {
+                        opcode: Opcode::Arg,
+                        width: 64,
+                        result: 0,
+                        operands: [0, 0], // frame pointer
+                        origin: 0,
+                    },
+                    Effect {
+                        opcode: Opcode::Const,
+                        width: 32,
+                        result: 1,
+                        operands: [42, 0],
+                        origin: 0,
+                    },
+                    Effect {
+                        opcode: Opcode::Return,
+                        width: 32,
+                        result: 2,
+                        operands: [1, 0],
+                        origin: 0,
+                    },
+                ],
+                successors: vec![],
+            }],
+        }
+    }
+
+    fn make_simple_ssa() -> SsaOutput {
+        use retent_ssa::domtree::DomTree;
+
+        SsaOutput {
+            dom_tree: DomTree {
+                idom: vec![0],
+                rpo: vec![0],
+                rpo_index: vec![0],
+                children: vec![vec![]],
+            },
+            predecessors: vec![vec![]],
+            successors: vec![vec![]],
+            phis: vec![vec![]],
+            variables: vec![Variable::Memory],
+            renamed: HashMap::new(),
+            next_value: 3,
+            block_count: 1,
+            effect_count: 3,
+        }
+    }
+
+    #[test]
+    fn decompile_simple_function() {
+        let ir = make_simple_ir();
+        let ssa = make_simple_ssa();
+        let config = DecompileConfig::default();
+
+        let result = decompile(&ir, &ssa, &config, &|_| None);
+        assert_eq!(result.inner.name, "sub_1000");
+        assert_eq!(result.inner.blocks.len(), 1);
+    }
+
+    #[test]
+    fn decompile_with_name() {
+        let ir = make_simple_ir();
+        let ssa = make_simple_ssa();
+        let config = DecompileConfig {
+            function_name: Some("my_func".to_owned()),
+            ..Default::default()
+        };
+
+        let result = decompile(&ir, &ssa, &config, &|_| None);
+        assert_eq!(result.inner.name, "my_func");
+    }
+
+    #[test]
+    fn decompile_no_type_recovery() {
+        let ir = make_simple_ir();
+        let ssa = make_simple_ssa();
+        let config = DecompileConfig {
+            run_type_recovery: false,
+            ..Default::default()
+        };
+
+        let result = decompile(&ir, &ssa, &config, &|_| None);
+        // Should succeed even without type recovery.
+        assert!(!result.inner.name.is_empty());
+    }
+
+    #[test]
+    fn return_type_inference() {
+        let ir = make_simple_ir();
+        let ssa = make_simple_ssa();
+        let config = DecompileConfig {
+            run_type_recovery: false,
+            ..Default::default()
+        };
+
+        let result = decompile(&ir, &ssa, &config, &|_| None);
+        // The return effect has width 32 and references a Const,
+        // so the return type should be inferred as int32_t or similar.
+        // With type recovery off, it falls back to I32.
+        match result.inner.return_type {
+            CType::I32 | CType::U32 | CType::Unknown(32) => {}
+            ref other => panic!("unexpected return type: {:?}", other),
+        }
+    }
+}

@@ -8,19 +8,18 @@
 //! to avoid duplication and tedious conversion layers. The emit crate
 //! owns the C type representation; we produce instances of it.
 
-use retent_emit::types as emit;
-use retent_emit::expr as emit_expr;
-use retent_types::{Address, BlockId, VarId};
+use retent_types::VarId;
 
 // Re-export the types that the decompile crate uses from emit.
-pub use retent_emit::types::{
-    CType, CallTarget, Local, LocalSource, Param, SsaBlock, SsaFunction,
-    Statement, StructDef, StructField, Terminator,
+// The emit crate re-exports everything from its `types` and `expr`
+// modules at the top level, so we import from `retent_emit::` directly.
+pub use retent_emit::{
+    BinOp, CType, CallTarget, Expr, Local, LocalSource, Param, Region, SsaBlock,
+    SsaFunction, Statement, StructDef, StructField, Terminator, UnOp,
 };
-pub use retent_emit::expr::{BinOp, Expr, UnOp};
 
 // ---------------------------------------------------------------------------
-// DecompiledFunction — the decompile pipeline's output
+// DecompiledFunction -- the decompile pipeline's output
 // ---------------------------------------------------------------------------
 
 /// A fully decompiled function, ready for C emission.
