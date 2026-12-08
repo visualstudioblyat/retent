@@ -5,4 +5,5 @@ edition.workspace = true
 
 [dependencies]
 retent-types = { path = "../types" }
-retent-ir = { path = "../ir" }
+object = { version = "0.36", features = ["read"] }
+anyhow = "1"
