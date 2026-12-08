@@ -298,10 +298,19 @@ fn build_function(
             for &val in std::iter::once(&phi.result).chain(phi.operands.iter().map(|(_, v)| v)) {
                 if val != 0 && !declared.contains(&val) && !param_ids.contains(&val) {
                     declared.insert(val);
+                    // Consult type recovery for phi-promoted locals.
+                    let ty = if let Some(ref result) = ctx.type_result {
+                        result.types.get(&val)
+                            .filter(|info| !matches!(info.ty, CType::Unknown(_)))
+                            .map(|info| info.ty.clone())
+                            .unwrap_or(CType::U64)
+                    } else {
+                        CType::U64
+                    };
                     locals.push(Local {
                         id: val,
                         name: None,
-                        ty: CType::U64,
+                        ty,
                         source: LocalSource::Synthetic,
                         initial_value: None,
                     });
@@ -348,10 +357,19 @@ fn build_function(
             if vid != 0 && !declared.contains(&vid) && !param_ids.contains(&vid) {
                 declared.insert(vid);
                 let name = reg_names.get(&vid).map(|s| s.to_string());
+                // Consult type recovery results for the local's type.
+                let ty = if let Some(ref result) = ctx.type_result {
+                    result.types.get(&vid)
+                        .filter(|info| !matches!(info.ty, CType::Unknown(_)))
+                        .map(|info| info.ty.clone())
+                        .unwrap_or(CType::U64)
+                } else {
+                    CType::U64
+                };
                 locals.push(Local {
                     id: vid,
                     name,
-                    ty: CType::U64,
+                    ty,
                     source: LocalSource::Synthetic,
                     initial_value: None,
                 });

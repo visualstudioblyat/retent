@@ -563,7 +563,7 @@ pub struct TypeRecoveryConfig {
 impl Default for TypeRecoveryConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 100_000,
+            max_iterations: 10_000,
             infer_signedness: true,
             use_known_signatures: true,
             hints: Vec::new(),
