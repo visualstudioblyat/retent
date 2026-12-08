@@ -12,6 +12,8 @@
 //! | Arithmetic | ADD, SUB, AND, OR, XOR, SHL, SHR, SAR             |
 //! | Compare    | CMP, TEST                                         |
 //! | Control    | JMP, Jcc (all conditions), CALL, RET               |
+//! | SSE move   | MOV{APS,UPS,DQA,DQU,APD,UPD} + AVX (V-prefix)     |
+//! | SSE misc   | XORPS, XORPD, PXOR + AVX (zeroing idiom)          |
 //! | Misc       | NOP, ENDBR32, ENDBR64                             |
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -927,6 +929,17 @@ fn lift_instruction(ctx: &mut LiftCtx, ins: &Instruction, base: u64) {
         Je | Jne | Jb | Jae | Jbe | Ja | Jl | Jge | Jle | Jg | Js | Jns
         | Jo | Jno | Jp | Jnp => lift_jcc(ctx, ins, origin),
 
+        // -- SSE/AVX data movement (128-bit) -----------------------------------
+        Movaps | Movups | Movdqa | Movdqu | Movapd | Movupd
+        | Vmovaps | Vmovups | Vmovdqa | Vmovdqu | Vmovapd | Vmovupd => {
+            lift_sse_move(ctx, ins, 128, origin);
+        }
+
+        // -- SSE/AVX register zeroing (xorps/xorpd/pxor xmm, xmm) --------
+        Xorps | Xorpd | Pxor | Vxorps | Vxorpd | Vpxor => {
+            lift_sse_zero_or_xor(ctx, ins, 128, origin);
+        }
+
         // -- nops -----------------------------------------------------------
         Nop | Endbr64 | Endbr32 => { /* intentionally empty */ }
 
@@ -1117,6 +1130,86 @@ fn lift_call(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
 fn lift_jcc(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
     let cond = ctx.emit_condition(ins.mnemonic(), origin);
     ctx.emit(Opcode::CondBranch, 1, [cond, 0], origin);
+}
+
+/// SSE move: memory→register (Load), register→memory (Store), or register→register (copy).
+fn lift_sse_move(ctx: &mut LiftCtx, ins: &Instruction, width: u16, origin: u32) {
+    if ins.op_count() < 2 {
+        ctx.emit(Opcode::Opaque, width, [0, 0], origin);
+        return;
+    }
+    let dst_kind = ins.op_kind(0);
+    let src_kind = ins.op_kind(1);
+
+    match (dst_kind, src_kind) {
+        // memory → register: Load
+        (OpKind::Register, OpKind::Memory) => {
+            let addr = ctx.compute_mem_addr(ins, origin);
+            let val = ctx.emit(Opcode::Load, width, [addr, 0], origin);
+            ctx.write_reg(ins.op_register(0), val);
+        }
+        // register → memory: Store
+        (OpKind::Memory, OpKind::Register) => {
+            let src = ctx.read_reg(ins.op_register(1));
+            let addr = ctx.compute_mem_addr(ins, origin);
+            ctx.emit(Opcode::Store, width, [addr, src], origin);
+        }
+        // register → register: copy
+        (OpKind::Register, OpKind::Register) => {
+            let src = ctx.read_reg(ins.op_register(1));
+            ctx.write_reg(ins.op_register(0), src);
+        }
+        _ => {
+            ctx.emit(Opcode::Opaque, width, [0, 0], origin);
+        }
+    }
+}
+
+/// SSE xor: `xorps`/`xorpd`/`pxor` — if both source operands are the same
+/// register, emit a zero constant (register-zeroing idiom); otherwise emit Xor.
+///
+/// Handles both 2-operand SSE (`xorps xmm0, xmm0`) and 3-operand AVX
+/// (`vxorps xmm0, xmm0, xmm0`) forms.
+fn lift_sse_zero_or_xor(ctx: &mut LiftCtx, ins: &Instruction, width: u16, origin: u32) {
+    let nops = ins.op_count();
+    if nops < 2 {
+        ctx.emit(Opcode::Opaque, width, [0, 0], origin);
+        return;
+    }
+
+    // Detect zeroing idiom: for 2-op SSE, op0==op1; for 3-op AVX, op1==op2.
+    let is_zeroing = if nops >= 3 {
+        // 3-operand AVX: vxorps dst, src1, src2 — zeroing when src1==src2
+        ins.op_kind(1) == OpKind::Register
+            && ins.op_kind(2) == OpKind::Register
+            && ins.op_register(1) == ins.op_register(2)
+    } else {
+        // 2-operand SSE: xorps dst, src — zeroing when dst==src
+        ins.op_kind(0) == OpKind::Register
+            && ins.op_kind(1) == OpKind::Register
+            && ins.op_register(0) == ins.op_register(1)
+    };
+
+    if is_zeroing {
+        let zero = ctx.emit_const(0, width, origin);
+        if ins.op_kind(0) == OpKind::Register {
+            ctx.write_reg(ins.op_register(0), zero);
+        }
+    } else if nops >= 3 {
+        // 3-operand AVX: vxorps dst, src1, src2
+        let left = ctx.read_src(ins, 1, width, origin);
+        let right = ctx.read_src(ins, 2, width, origin);
+        let result = ctx.emit(Opcode::Xor, width, [left, right], origin);
+        if ins.op_kind(0) == OpKind::Register {
+            ctx.write_reg(ins.op_register(0), result);
+        }
+    } else {
+        // 2-operand SSE: xorps dst, src
+        let (left, dest) = ctx.read_dst(ins, width, origin);
+        let right = ctx.read_src(ins, 1, width, origin);
+        let result = ctx.emit(Opcode::Xor, width, [left, right], origin);
+        ctx.write_dst(dest, result, width, origin);
+    }
 }
 
 /// Shared helper: resolve the target value for a branch or call.
@@ -1365,6 +1458,110 @@ mod tests {
                 .iter()
                 .any(|e| e.opcode == Opcode::Call),
             "expected a Call effect",
+        );
+    }
+
+    #[test]
+    fn sse_movaps_load_store() {
+        // 0f 28 07    = movaps xmm0, [rdi]   (load)
+        // 0f 29 07    = movaps [rdi], xmm0    (store)
+        // c3          = ret
+        let code = [0x0f, 0x28, 0x07, 0x0f, 0x29, 0x07, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        // movaps xmm0, [rdi] should produce a Load with width=128
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Load && e.width == 128),
+            "movaps xmm0, [rdi] should emit Load(128)",
+        );
+        // movaps [rdi], xmm0 should produce a Store with width=128
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Store && e.width == 128),
+            "movaps [rdi], xmm0 should emit Store(128)",
+        );
+        // No opaques should remain
+        assert!(
+            !effects.iter().any(|e| e.opcode == Opcode::Opaque),
+            "SSE moves should not produce Opaque effects",
+        );
+    }
+
+    #[test]
+    fn sse_xorps_zeroing() {
+        // 0f 57 c0    = xorps xmm0, xmm0 (zeroing)
+        // c3          = ret
+        let code = [0x0f, 0x57, 0xc0, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        // xorps xmm0, xmm0 should produce Const(0) with width=128
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Const && e.width == 128),
+            "xorps xmm0, xmm0 should emit Const(0) at 128-bit",
+        );
+        assert!(
+            !effects.iter().any(|e| e.opcode == Opcode::Opaque),
+            "xorps zeroing should not produce Opaque",
+        );
+    }
+
+    #[test]
+    fn sse_pxor_zeroing() {
+        // 66 0f ef c0  = pxor xmm0, xmm0 (zeroing)
+        // c3           = ret
+        let code = [0x66, 0x0f, 0xef, 0xc0, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Const && e.width == 128),
+            "pxor xmm0, xmm0 should emit Const(0) at 128-bit",
+        );
+        assert!(
+            !effects.iter().any(|e| e.opcode == Opcode::Opaque),
+            "pxor zeroing should not produce Opaque",
+        );
+    }
+
+    #[test]
+    fn avx_vmovdqa_load_store() {
+        // c5 f9 6f 07  = vmovdqa xmm0, [rdi]  (load)
+        // c5 f9 7f 07  = vmovdqa [rdi], xmm0   (store)
+        // c3           = ret
+        let code = [0xc5, 0xf9, 0x6f, 0x07, 0xc5, 0xf9, 0x7f, 0x07, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Load && e.width == 128),
+            "vmovdqa xmm0, [rdi] should emit Load(128)",
+        );
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Store && e.width == 128),
+            "vmovdqa [rdi], xmm0 should emit Store(128)",
+        );
+        assert!(
+            !effects.iter().any(|e| e.opcode == Opcode::Opaque),
+            "AVX moves should not produce Opaque effects",
+        );
+    }
+
+    #[test]
+    fn avx_vxorps_zeroing() {
+        // c5 f8 57 c0  = vxorps xmm0, xmm0, xmm0 (zeroing)
+        // c3           = ret
+        let code = [0xc5, 0xf8, 0x57, 0xc0, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Const && e.width == 128),
+            "vxorps xmm0, xmm0, xmm0 should emit Const(0) at 128-bit",
+        );
+        assert!(
+            !effects.iter().any(|e| e.opcode == Opcode::Opaque),
+            "vxorps zeroing should not produce Opaque",
         );
     }
 
