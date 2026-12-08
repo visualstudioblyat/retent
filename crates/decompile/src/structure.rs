@@ -1131,6 +1131,7 @@ mod tests {
         let ir = FunctionIr {
             entry: 0,
             blocks: vec![],
+            jump_tables: vec![],
         };
         let regions = structure_cfg(&ir);
         assert!(regions.is_empty());
@@ -1147,6 +1148,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let regions = structure_cfg(&ir);
         assert_eq!(regions.len(), 1);
@@ -1194,6 +1196,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            jump_tables: vec![],
         };
         let regions = structure_cfg(&ir);
         // Should have: Block(0), IfThenElse, Block(3)
@@ -1231,6 +1234,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            jump_tables: vec![],
         };
         let regions = structure_cfg(&ir);
         let has_while = regions
@@ -1269,6 +1273,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            jump_tables: vec![],
         };
         let regions = structure_cfg(&ir);
         let has_if = regions

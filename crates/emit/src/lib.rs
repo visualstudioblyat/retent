@@ -648,7 +648,7 @@ pub fn format_ctype(ty: &CType) -> String {
         CType::F64 => "double".to_owned(),
         CType::Ptr(inner) => {
             if **inner == CType::Char {
-                "char *".to_owned()
+                "const char *".to_owned()
             } else {
                 format!("{} *", format_ctype(inner))
             }

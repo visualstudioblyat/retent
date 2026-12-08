@@ -1260,6 +1260,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         }
     }
 

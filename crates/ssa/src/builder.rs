@@ -890,6 +890,7 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            jump_tables: vec![],
         };
         let result = build(&ir, &layout).unwrap();
         // Block 3 should have a phi node for the stack slot variable.
@@ -916,6 +917,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let result = build(&ir, &layout).unwrap();
         // Should succeed without stack slots.
@@ -964,6 +966,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let result = build(&ir, &layout).unwrap();
         // VarId 0 = Memory, VarId 1 = slot at -16, VarId 2 = slot at -24
@@ -980,6 +983,7 @@ mod tests {
         let ir = FunctionIr {
             entry: 0x1000,
             blocks: vec![],
+            jump_tables: vec![],
         };
         assert!(build(&ir, &layout).is_err());
     }

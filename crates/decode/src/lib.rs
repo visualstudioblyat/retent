@@ -41,7 +41,7 @@ pub fn decode_function_with_imports(
     got_names: &std::collections::HashMap<u64, String>,
     known_starts: &BTreeSet<u64>,
 ) -> FunctionIr {
-    let (instructions, tail_call_sites) = decode_all(bytes, base_address, got_names, known_starts);
+    let (instructions, tail_call_sites, raw_jump_tables) = decode_all(bytes, base_address, got_names, known_starts);
     if instructions.is_empty() {
         return FunctionIr {
             entry: base_address,
@@ -51,7 +51,16 @@ pub fn decode_function_with_imports(
     }
 
     // Identify basic-block leaders.
-    let leaders = find_leaders(&instructions, base_address);
+    let mut leaders = find_leaders(&instructions, base_address);
+
+    // Jump table targets are also leaders (they're the start of case blocks).
+    for jt in &raw_jump_tables {
+        for &target in &jt.targets {
+            if instructions.iter().any(|i| i.ip() == target) {
+                leaders.insert(target);
+            }
+        }
+    }
 
     // Map instruction address -> index for fast lookup.
     let addr_to_idx: BTreeMap<u64, usize> = instructions
@@ -256,11 +265,16 @@ fn decode_all(
                 }
                 FlowControl::IndirectBranch => {
                     // Try jump table recovery before giving up.
-                    let targets = recover_jump_table(&ins, &decoded, bytes, ip);
+                    let (targets, table_addr) = recover_jump_table_with_addr(&ins, &decoded, bytes, ip);
                     if !targets.is_empty() {
                         for t in &targets {
                             queue.push_back(*t);
                         }
+                        raw_jump_tables.push(RawJumpTable {
+                            jmp_addr: ins.ip(),
+                            table_address: table_addr,
+                            targets: targets.clone(),
+                        });
                         // Also queue fallthrough in case there's code after the table
                         queue.push_back(ins.next_ip());
                     }
@@ -282,7 +296,7 @@ fn decode_all(
         }
     }
 
-    (decoded.into_values().collect(), tail_call_sites)
+    (decoded.into_values().collect(), tail_call_sites, raw_jump_tables)
 }
 
 /// Determine if a jump target represents a tail call rather than internal
@@ -401,6 +415,17 @@ fn recover_jump_table(
     bytes: &[u8],
     code_base: u64,
 ) -> Vec<u64> {
+    recover_jump_table_with_addr(jmp_insn, decoded, bytes, code_base).0
+}
+
+/// Like `recover_jump_table`, but also returns the table address and preserves
+/// duplicate targets (maintaining index-to-target mapping for switch/case emission).
+fn recover_jump_table_with_addr(
+    jmp_insn: &Instruction,
+    decoded: &BTreeMap<u64, Instruction>,
+    bytes: &[u8],
+    code_base: u64,
+) -> (Vec<u64>, u64) {
     let mut targets = Vec::new();
     let jmp_addr = jmp_insn.ip();
 
@@ -438,7 +463,7 @@ fn recover_jump_table(
 
     let table_addr = match table_base {
         Some(a) => a,
-        None => return targets,
+        None => return (targets, 0),
     };
 
     // Default bound if we couldn't find the CMP: read up to 256 entries.
@@ -450,9 +475,12 @@ fn recover_jump_table(
 
     let table_file_offset = match table_file_offset {
         Some(o) if o + 4 <= bytes.len() => o,
-        _ => return targets,
+        _ => return (targets, table_addr),
     };
 
+    // For the full target list (including duplicates for switch cases), keep all entries.
+    // The dedup version is returned by recover_jump_table() for the decode queue.
+    let mut all_targets = Vec::new();
     for i in 0..max_entries {
         let entry_offset = table_file_offset + i * 4;
         if entry_offset + 4 > bytes.len() { break; }
@@ -471,13 +499,16 @@ fn recover_jump_table(
             break; // Out of bounds — we've read past the table.
         }
 
-        // Avoid duplicate targets.
+        all_targets.push(target);
+
+        // For the decode queue: avoid duplicate targets.
         if !targets.contains(&target) {
             targets.push(target);
         }
     }
 
-    targets
+    // Return full target list (with duplicates) for switch/case mapping.
+    (all_targets, table_addr)
 }
 
 fn iced_reg_to_idx(reg: Register) -> u8 {

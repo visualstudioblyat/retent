@@ -588,6 +588,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
 
         let mut analyzer = CallAnalyzer::new(&SYSV_AMD64);
@@ -624,6 +625,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
 
         let mut analyzer = CallAnalyzer::new(&SYSV_AMD64);
@@ -654,6 +656,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
 
         let count = estimate_param_count(&ir, &SYSV_AMD64);

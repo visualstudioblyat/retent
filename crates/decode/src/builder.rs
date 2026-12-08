@@ -225,6 +225,7 @@ impl FunctionBuilder {
         FunctionIr {
             entry: self.entry,
             blocks: self.blocks,
+            jump_tables: vec![],
         }
     }
 
