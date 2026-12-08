@@ -146,10 +146,10 @@ fn find_candidates(
     let mut candidates = Vec::new();
 
     for (&base_var, accesses) in patterns {
-        // Only consider function parameters as struct bases.
-        if !param_ids.contains(&base_var) {
-            continue;
-        }
+        // Consider any pointer base with enough accesses — not just parameters.
+        // RecStruct (USENIX 2026) and OSPREY (S&P 2021) both recover structs
+        // from stack-local bases, not just parameter pointers.
+        let _ = param_ids; // kept for future prioritization
 
         // Group by offset and collect the widest access at each offset.
         let mut fields: BTreeMap<u64, FieldInfo> = BTreeMap::new();

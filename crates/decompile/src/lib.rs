@@ -143,11 +143,11 @@ pub fn decompile_with_strings(
     // Stage 4c: SCCP — sparse conditional constant propagation.
     sccp::propagate(&mut result.inner);
 
-    // Stage 4d: Expression propagation — multi-pass forward substitution.
-    propagate::propagate(&mut result.inner);
-
-    // Stage 4e: Struct recovery — group pointer+offset patterns into struct fields.
+    // Stage 4d: Struct recovery BEFORE propagation — needs base+offset patterns intact.
     structs::recover(&mut result.inner);
+
+    // Stage 4e: Expression propagation — multi-pass forward substitution.
+    propagate::propagate(&mut result.inner);
 
     // Stage 5: Condense — fold temporaries, suppress noise, resolve strings.
     condense::condense_with_strings_and_frame(&mut result.inner, string_resolver, frame_info);
@@ -205,6 +205,33 @@ fn ensure_all_vars_declared(func: &mut retent_emit::SsaFunction) {
             }
             true
         });
+    }
+
+    // --- Fix E: Narrow types from usage patterns (bool detection) ---
+    // If a variable is only used in boolean context (if condition, comparison result),
+    // narrow it from uint64_t to bool. Research: GCC boolify-compares, Mesa phi_to_bool.
+    {
+        let mut comparison_results: HashSet<u32> = HashSet::new();
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                if let retent_emit::Statement::Assign { dst, expr } = stmt {
+                    if matches!(expr,
+                        retent_emit::Expr::BinOp { op: retent_emit::BinOp::CmpEq | retent_emit::BinOp::CmpNe
+                            | retent_emit::BinOp::CmpLtU | retent_emit::BinOp::CmpLeU
+                            | retent_emit::BinOp::CmpGtU | retent_emit::BinOp::CmpGeU
+                            | retent_emit::BinOp::CmpLtS | retent_emit::BinOp::CmpLeS
+                            | retent_emit::BinOp::CmpGtS | retent_emit::BinOp::CmpGeS, .. }
+                    ) {
+                        comparison_results.insert(*dst);
+                    }
+                }
+            }
+        }
+        for local in &mut func.locals {
+            if comparison_results.contains(&local.id) {
+                local.ty = retent_emit::CType::Bool;
+            }
+        }
     }
 
     // --- Fix A/original: Ensure every referenced var is declared ---
