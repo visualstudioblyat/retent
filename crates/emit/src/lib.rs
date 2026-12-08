@@ -51,8 +51,12 @@ struct EmitCtx<'a> {
     output: String,
     indent: usize,
     /// Which blocks we've already emitted (for goto-based fallback).
+    /// Reserved for future use: tracking which blocks have been emitted
+    /// during goto-based fallback emission.
+    #[allow(dead_code)]
     emitted: Vec<bool>,
-    /// Block labels that are actually targeted by a goto.
+    /// Reserved for future use: blocks that are actually targeted by a goto.
+    #[allow(dead_code)]
     goto_targets: Vec<bool>,
 }
 
@@ -167,7 +171,7 @@ impl<'a> EmitCtx<'a> {
             let name = local_name(local);
             let ty = format_ctype(&local.ty);
             if let Some(ref init) = local.initial_value {
-                self.line(&format!("{} {} = {};", ty, name, format_expr(init)));
+                self.line(&format!("{} {} = {};", ty, name, self.fmt_expr(init)));
             } else {
                 self.line(&format!("{} {};", ty, name));
             }
@@ -239,7 +243,7 @@ impl<'a> EmitCtx<'a> {
         then_body: &[Region],
         else_body: &[Region],
     ) {
-        self.line(&format!("if ({}) {{", format_expr(condition)));
+        self.line(&format!("if ({}) {{", self.fmt_expr(condition)));
         self.indent += 1;
         self.emit_regions(then_body);
         self.indent -= 1;
@@ -255,7 +259,7 @@ impl<'a> EmitCtx<'a> {
     }
 
     fn emit_while(&mut self, condition: &Expr, body: &[Region]) {
-        self.line(&format!("while ({}) {{", format_expr(condition)));
+        self.line(&format!("while ({}) {{", self.fmt_expr(condition)));
         self.indent += 1;
         self.emit_regions(body);
         self.indent -= 1;
@@ -267,7 +271,7 @@ impl<'a> EmitCtx<'a> {
         self.indent += 1;
         self.emit_regions(body);
         self.indent -= 1;
-        self.line(&format!("}} while ({});", format_expr(condition)));
+        self.line(&format!("}} while ({});", self.fmt_expr(condition)));
     }
 
     /// Emit the statements of a single basic block (without its terminator,
@@ -289,15 +293,15 @@ impl<'a> EmitCtx<'a> {
         match stmt {
             Statement::Assign { dst, expr } => {
                 let dst_name = self.var_name(*dst);
-                self.line(&format!("{} = {};", dst_name, format_expr(expr)));
+                self.line(&format!("{} = {};", dst_name, self.fmt_expr(expr)));
             }
             Statement::Store { addr, value, width } => {
                 let cast = width_to_ptr_type(*width);
                 self.line(&format!(
                     "*({} *){} = {};",
                     cast,
-                    format_expr(addr),
-                    format_expr(value),
+                    self.fmt_expr(addr),
+                    self.fmt_expr(value),
                 ));
             }
             Statement::Call {
@@ -305,7 +309,7 @@ impl<'a> EmitCtx<'a> {
                 target,
                 args,
             } => {
-                let call_text = format_call(target, args);
+                let call_text = self.fmt_call(target, args);
                 match result {
                     Some(var_id) => {
                         let name = self.var_name(*var_id);
@@ -320,7 +324,7 @@ impl<'a> EmitCtx<'a> {
                 self.line("return;");
             }
             Statement::Return(Some(expr)) => {
-                self.line(&format!("return {};", format_expr(expr)));
+                self.line(&format!("return {};", self.fmt_expr(expr)));
             }
             Statement::Comment(text) => {
                 self.line(&format!("// {}", text));
@@ -350,6 +354,22 @@ impl<'a> EmitCtx<'a> {
         }
         // Fallback: generic name.
         format!("v{}", var_id)
+    }
+
+    /// Format an expression with variable names resolved.
+    fn fmt_expr(&self, expr: &Expr) -> String {
+        substitute_names(expr, &|id| self.var_name(id))
+    }
+
+    /// Format a function call with variable names resolved.
+    fn fmt_call(&self, target: &CallTarget, args: &[Expr]) -> String {
+        let name = match target {
+            CallTarget::Direct(name) => name.clone(),
+            CallTarget::Indirect(expr) => format!("({})", self.fmt_expr(expr)),
+            CallTarget::Address(addr) => format!("sub_{:x}", addr),
+        };
+        let arg_text: Vec<String> = args.iter().map(|a| self.fmt_expr(a)).collect();
+        format!("{}({})", name, arg_text.join(", "))
     }
 }
 
@@ -432,16 +452,6 @@ fn width_to_ptr_type(width: u16) -> &'static str {
     }
 }
 
-/// Format a function call expression.
-fn format_call(target: &CallTarget, args: &[Expr]) -> String {
-    let name = match target {
-        CallTarget::Direct(name) => name.clone(),
-        CallTarget::Indirect(expr) => format!("({})", format_expr(expr)),
-        CallTarget::Address(addr) => format!("sub_{:x}", addr),
-    };
-    let arg_text: Vec<String> = args.iter().map(|a| format_expr(a)).collect();
-    format!("{}({})", name, arg_text.join(", "))
-}
 
 // ---------------------------------------------------------------------------
 // Tests
