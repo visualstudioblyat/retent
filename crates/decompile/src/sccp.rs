@@ -552,6 +552,49 @@ fn any_operand_non_const(expr: &Expr, lattice: &HashMap<VarId, Lattice>) -> bool
 // Rewrite phase
 // ---------------------------------------------------------------------------
 
+/// Simplify algebraic identity operations after constant substitution.
+/// E.g. `0 + x -> x`, `x - 0 -> x`, `1 * x -> x`, `x * 1 -> x`,
+/// `x & x -> x`, `x ^ 0 -> x`, `x | 0 -> x`.
+fn simplify_identity(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
+    // rhs is Const(0, _)
+    if let Expr::Const(0, _) = &rhs {
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor
+            | BinOp::Shl | BinOp::ShrU | BinOp::ShrS => return lhs,
+            _ => {}
+        }
+    }
+    // lhs is Const(0, _)
+    if let Expr::Const(0, _) = &lhs {
+        match op {
+            BinOp::Add | BinOp::Or | BinOp::Xor => return rhs,
+            BinOp::Mul | BinOp::And | BinOp::Shl | BinOp::ShrU | BinOp::ShrS => {
+                return lhs; // 0 * x = 0, 0 & x = 0, 0 << x = 0
+            }
+            _ => {}
+        }
+    }
+    // rhs is Const(1, _)
+    if let Expr::Const(1, _) = &rhs {
+        match op {
+            BinOp::Mul | BinOp::DivU | BinOp::DivS => return lhs,
+            _ => {}
+        }
+    }
+    // lhs is Const(1, _)
+    if let Expr::Const(1, _) = &lhs {
+        match op {
+            BinOp::Mul => return rhs,
+            _ => {}
+        }
+    }
+    Expr::BinOp {
+        op,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+    }
+}
+
 /// Substitute known constants into an expression.
 fn substitute_consts(expr: &Expr, lattice: &HashMap<VarId, Lattice>) -> Expr {
     match expr {
@@ -570,11 +613,8 @@ fn substitute_consts(expr: &Expr, lattice: &HashMap<VarId, Lattice>) -> Expr {
                     return Expr::Const(result, w);
                 }
             }
-            Expr::BinOp {
-                op: *op,
-                lhs: Box::new(new_lhs),
-                rhs: Box::new(new_rhs),
-            }
+            // Try algebraic identity simplification.
+            simplify_identity(*op, new_lhs, new_rhs)
         }
 
         Expr::UnOp { op, operand } => {
