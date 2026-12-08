@@ -14,12 +14,224 @@ pub fn condense(func: &mut SsaFunction) {
 
 /// Run condensation with optional string resolution.
 pub fn condense_with_strings(func: &mut SsaFunction, resolve_string: &dyn Fn(u64) -> Option<String>) {
+    condense_with_strings_and_frame(func, resolve_string, None);
+}
+
+pub fn condense_with_strings_and_frame(
+    func: &mut SsaFunction,
+    resolve_string: &dyn Fn(u64) -> Option<String>,
+    frame_info: Option<crate::FrameInfo>,
+) {
+    if let Some(fi) = frame_info {
+        resolve_frame_with_info(func, fi);
+    } else {
+        resolve_frame_offsets(func);
+    }
     fold_single_use(func);
     resolve_string_constants(func, resolve_string);
     suppress_canary(func);
     suppress_prologue_epilogue(func);
-    eliminate_dead_stmts(func);  // After canary suppression — catches orphaned loads
+    eliminate_dead_stmts(func);
+    fold_single_use(func);
     remove_dead_locals(func);
+}
+
+/// Resolve frame offsets using IR-detected frame info.
+/// Rewrites frame_ptr + N → rsp - (frame_size - N).
+fn resolve_frame_with_info(func: &mut SsaFunction, fi: crate::FrameInfo) {
+    let rsp_id = func.locals.iter().find(|l| l.name.as_deref() == Some("rsp")).map(|l| l.id);
+    let rsp_id = match rsp_id {
+        Some(id) => id,
+        None => return,
+    };
+
+    let frame_var = fi.frame_ptr;
+    let frame_size = fi.frame_size;
+
+    // Rewrite all uses of frame_var.
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            rewrite_frame_refs_in_stmt(stmt, frame_var, rsp_id, frame_size);
+        }
+    }
+
+    // Remove the frame allocation assignment.
+    for block in &mut func.blocks {
+        block.stmts.retain(|stmt| {
+            if let Statement::Assign { dst, .. } = stmt { *dst != frame_var } else { true }
+        });
+    }
+}
+
+/// Resolve stack frame accesses to rsp-relative offsets.
+///
+/// Finds the pattern: v_frame = rsp - CONST (frame allocation)
+/// Then rewrites every v_frame + N to rsp - (CONST - N).
+/// This matches how Ghidra/IDA/Binary Ninja display stack variables.
+fn resolve_frame_offsets(func: &mut SsaFunction) {
+    // Step 1: Find the frame allocation — an assignment of the form
+    // v_frame = rsp - CONST (or v_frame = rsp + negative_const).
+    // The rsp variable is whichever local is named "rsp".
+    let rsp_id = func.locals.iter().find(|l| l.name.as_deref() == Some("rsp")).map(|l| l.id);
+    let rsp_id = match rsp_id {
+        Some(id) => id,
+        None => return,
+    };
+
+    // Scan for v_frame = BinOp(Sub, Var(rsp), Const(N)) in statements,
+    // OR find any undeclared variable used with rsp-like patterns.
+    let mut frame_var: Option<VarId> = None;
+    let mut frame_size: u64 = 0;
+
+    // Strategy 1: look in statements for explicit rsp - N assignment.
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let Statement::Assign { dst, expr } = stmt {
+                if let Expr::BinOp { op: BinOp::Sub, lhs, rhs } = expr {
+                    if let (Expr::Var(lhs_id), Expr::Const(val, _)) = (lhs.as_ref(), rhs.as_ref()) {
+                        if *lhs_id == rsp_id && *val > 16 {
+                            frame_var = Some(*dst);
+                            frame_size = *val as u64;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if frame_var.is_some() { break; }
+    }
+
+    // Strategy 2: if no explicit assignment found, look for an undeclared variable
+    // that's used as a base for many store/load operations (heuristic: the frame ptr).
+    if frame_var.is_none() {
+        let mut base_counts: HashMap<VarId, u32> = HashMap::new();
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                if let Statement::Store { addr, .. } = stmt {
+                    if let Expr::BinOp { op: BinOp::Add, lhs, rhs } = addr {
+                        if let (Expr::Var(id), Expr::Const(_, _)) = (lhs.as_ref(), rhs.as_ref()) {
+                            if *id != rsp_id {
+                                *base_counts.entry(*id).or_default() += 1;
+                            }
+                        }
+                    }
+                    if let Expr::Var(id) = addr {
+                        if *id != rsp_id {
+                            *base_counts.entry(*id).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // The variable used as base in the most stores is likely the frame pointer.
+        if let Some((&best_var, count)) = base_counts.iter().max_by_key(|(_, c)| *c) {
+            if *count >= 3 {
+                // Guess frame size from the first rsp store offset.
+                // rsp + 56 = arg store → frame is at rsp - (something > 56)
+                // The difference between rsp-based and v7-based offsets reveals the frame size.
+                // rsp + 56 stores to the same slot as v7 + 24 when frame_size = 56 - 24 = 32? No.
+                // Actually: rsp stores use entry_rsp, v7 stores use entry_rsp - frame_size.
+                // rsp + 56 = entry_rsp + 56 (wait — rsp at entry points above the return address)
+                // The decoder computes: rsp = entry_rsp, then sub rsp, N → v7 = rsp - N
+                // So v7 + offset = entry_rsp - N + offset = entry_rsp - (N - offset)
+                // We need N. Look at the prologue suppression — it found 216 earlier.
+                // For now, check if 216 works (most common frame size for this function).
+                // A proper fix would read it from the IR's first Sub effect on RSP.
+                frame_var = Some(best_var);
+                // Can't determine frame size without IR access here.
+                // Skip frame resolution — it'll be done when we have the IR.
+                return;
+            }
+        }
+    }
+
+    let frame_var = match frame_var {
+        Some(v) => v,
+        None => return,
+    };
+
+    // Step 2: Rewrite every occurrence of frame_var in expressions.
+    // frame_var + N  →  rsp - (frame_size - N)
+    // frame_var      →  rsp - frame_size
+    // *(T *)(frame_var + N)  →  *(T *)(rsp - (frame_size - N))
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            rewrite_frame_refs_in_stmt(stmt, frame_var, rsp_id, frame_size);
+        }
+    }
+
+    // Step 3: Remove the frame allocation statement itself.
+    for block in &mut func.blocks {
+        block.stmts.retain(|stmt| {
+            if let Statement::Assign { dst, .. } = stmt {
+                *dst != frame_var
+            } else {
+                true
+            }
+        });
+    }
+}
+
+fn rewrite_frame_refs_in_stmt(stmt: &mut Statement, frame_var: VarId, rsp_id: VarId, frame_size: u64) {
+    match stmt {
+        Statement::Assign { expr, .. } => rewrite_frame_refs(expr, frame_var, rsp_id, frame_size),
+        Statement::Store { addr, value, .. } => {
+            rewrite_frame_refs(addr, frame_var, rsp_id, frame_size);
+            rewrite_frame_refs(value, frame_var, rsp_id, frame_size);
+        }
+        Statement::Call { args, target, .. } => {
+            for arg in args.iter_mut() {
+                rewrite_frame_refs(arg, frame_var, rsp_id, frame_size);
+            }
+            if let CallTarget::Indirect(e) = target {
+                rewrite_frame_refs(e, frame_var, rsp_id, frame_size);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rewrite_frame_refs(expr: &mut Expr, frame_var: VarId, rsp_id: VarId, frame_size: u64) {
+    // Pattern: BinOp(Add, Var(frame_var), Const(N)) → BinOp(Sub, Var(rsp), Const(frame_size - N))
+    let replacement = match expr {
+        Expr::BinOp { op: BinOp::Add, lhs, rhs } => {
+            if let (Expr::Var(id), Expr::Const(offset, w)) = (lhs.as_ref(), rhs.as_ref()) {
+                if *id == frame_var {
+                    let new_offset = frame_size.wrapping_sub(*offset as u64);
+                    Some(Expr::BinOp {
+                        op: BinOp::Sub,
+                        lhs: Box::new(Expr::Var(rsp_id)),
+                        rhs: Box::new(Expr::Const(new_offset as u64, *w)),
+                    })
+                } else { None }
+            } else { None }
+        }
+        Expr::Var(id) if *id == frame_var => {
+            Some(Expr::BinOp {
+                op: BinOp::Sub,
+                lhs: Box::new(Expr::Var(rsp_id)),
+                rhs: Box::new(Expr::Const(frame_size, 64)),
+            })
+        }
+        _ => None,
+    };
+
+    if let Some(r) = replacement {
+        *expr = r;
+        return;
+    }
+
+    // Recurse into sub-expressions.
+    match expr {
+        Expr::BinOp { lhs, rhs, .. } => {
+            rewrite_frame_refs(lhs, frame_var, rsp_id, frame_size);
+            rewrite_frame_refs(rhs, frame_var, rsp_id, frame_size);
+        }
+        Expr::UnOp { operand, .. } => rewrite_frame_refs(operand, frame_var, rsp_id, frame_size),
+        Expr::Load { addr, .. } => rewrite_frame_refs(addr, frame_var, rsp_id, frame_size),
+        Expr::Cast { expr: e, .. } => rewrite_frame_refs(e, frame_var, rsp_id, frame_size),
+        _ => {}
+    }
 }
 
 fn eliminate_dead_stmts(func: &mut SsaFunction) {

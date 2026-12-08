@@ -127,10 +127,61 @@ pub fn decompile_with_strings(
     // Stage 3: Build the function.
     let mut result = build_function(&ctx, symbol_lookup);
 
-    // Stage 4: Condense — fold temporaries, suppress noise, resolve strings.
-    condense::condense_with_strings(&mut result.inner, string_resolver);
+    // Stage 4: Detect frame allocation from IR (sub rsp, N).
+    let frame_info = detect_frame_allocation(ir);
+
+    // Stage 5: Condense — fold temporaries, suppress noise, resolve strings.
+    condense::condense_with_strings_and_frame(&mut result.inner, string_resolver, frame_info);
 
     result
+}
+
+/// Frame allocation info detected from the IR.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameInfo {
+    pub frame_ptr: u32,
+    pub frame_size: u64,
+    pub entry_rsp: u32,
+}
+
+fn detect_frame_allocation(ir: &FunctionIr) -> Option<FrameInfo> {
+    // Find Sub effect tagged with RSP register.
+    for block in &ir.blocks {
+        for eff in &block.effects {
+            if eff.opcode == Opcode::Sub && eff.reg == retent_ir::reg::RSP {
+                // eff.result = new rsp, eff.operands[0] = old rsp, eff.operands[1] = const
+                if let Some(c) = block.effects.iter().find(|e| e.result == eff.operands[1] && e.opcode == Opcode::Const) {
+                    let size = c.operands[0] as u64 | ((c.operands[1] as u64) << 32);
+                    if size > 8 {
+                        return Some(FrameInfo {
+                            frame_ptr: eff.result,
+                            frame_size: size,
+                            entry_rsp: eff.operands[0],
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Also check exit_regs for RSP and trace backward.
+    if let Some(block) = ir.blocks.first() {
+        if let Some(&(_, rsp_val)) = block.exit_regs.iter().find(|(r, _)| *r == retent_ir::reg::RSP) {
+            if let Some(eff) = block.effects.iter().find(|e| e.result == rsp_val && e.opcode == Opcode::Sub) {
+                if let Some(c) = block.effects.iter().find(|e| e.result == eff.operands[1] && e.opcode == Opcode::Const) {
+                    let size = c.operands[0] as u64 | ((c.operands[1] as u64) << 32);
+                    if size > 8 {
+                        return Some(FrameInfo {
+                            frame_ptr: eff.result,
+                            frame_size: size,
+                            entry_rsp: eff.operands[0],
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
