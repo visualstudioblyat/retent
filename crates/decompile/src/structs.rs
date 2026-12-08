@@ -63,17 +63,68 @@ fn build_def_map(func: &SsaFunction) -> HashMap<u32, Expr> {
 /// variable definitions to handle the common IR pattern where
 /// `v = base + offset; Store(Var(v), ...)` stores through a computed address.
 fn extract_base_offset_through_defs(expr: &Expr, defs: &HashMap<u32, Expr>) -> Option<(u32, u64)> {
-    // First try the expression directly.
-    if let Some(result) = extract_base_offset(expr) {
-        return Some(result);
-    }
-    // If it's a bare Var, look up its definition and try that.
+    // For bare Var nodes, prefer looking through the def to find the real
+    // base+offset. Fall back to (var, 0) only if there is no def or
+    // the def doesn't match a base+offset pattern.
     if let Expr::Var(id) = expr {
         if let Some(def_expr) = defs.get(id) {
-            return extract_base_offset(def_expr);
+            if let Some(result) = extract_base_offset_deep(def_expr, defs) {
+                return Some(result);
+            }
         }
+        // No def or def didn't match — treat as base at offset 0.
+        return Some((*id, 0));
     }
-    None
+    // For non-Var expressions, try directly (possibly tracing through defs
+    // for inner Var nodes).
+    extract_base_offset_deep(expr, defs)
+}
+
+/// Like `extract_base_offset` but also traces through variable definitions
+/// for Var nodes encountered during recursion.
+fn extract_base_offset_deep(expr: &Expr, defs: &HashMap<u32, Expr>) -> Option<(u32, u64)> {
+    match expr {
+        Expr::Var(id) => {
+            // Try to look through the def for this variable.
+            if let Some(def_expr) = defs.get(id) {
+                if let Some(result) = extract_base_offset_deep(def_expr, defs) {
+                    return Some(result);
+                }
+            }
+            Some((*id, 0))
+        }
+        Expr::BinOp { op: BinOp::Add, lhs, rhs } => {
+            if let Expr::Const(c, _) = rhs.as_ref() {
+                let (base, off) = extract_base_offset_deep(lhs, defs)?;
+                let signed_off = off as i64 + *c as i64;
+                if signed_off < 0 || signed_off as u64 > MAX_STRUCT_OFFSET {
+                    return None;
+                }
+                return Some((base, signed_off as u64));
+            }
+            if let Expr::Const(c, _) = lhs.as_ref() {
+                let (base, off) = extract_base_offset_deep(rhs, defs)?;
+                let signed_off = off as i64 + *c as i64;
+                if signed_off < 0 || signed_off as u64 > MAX_STRUCT_OFFSET {
+                    return None;
+                }
+                return Some((base, signed_off as u64));
+            }
+            None
+        }
+        Expr::BinOp { op: BinOp::Sub, lhs, rhs } => {
+            if let Expr::Const(c, _) = rhs.as_ref() {
+                let (base, off) = extract_base_offset_deep(lhs, defs)?;
+                let signed_off = off as i64 - *c as i64;
+                if signed_off < 0 || signed_off as u64 > MAX_STRUCT_OFFSET {
+                    return None;
+                }
+                return Some((base, signed_off as u64));
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// Collect all memory accesses via base pointer + constant offset.
@@ -88,9 +139,6 @@ fn collect_access_patterns(func: &SsaFunction) -> HashMap<u32, Vec<AccessPattern
             match stmt {
                 // Store { addr, value, width }
                 Statement::Store { addr, value: _, width } => {
-                    if let Expr::Var(v) = addr {
-                        eprintln!("[struct-dbg] Store Var({}) def={:?} resolved={:?}", v, defs.get(v), extract_base_offset_through_defs(addr, &defs));
-                    }
                     if let Some((base, offset)) = extract_base_offset_through_defs(addr, &defs) {
                         patterns.entry(base).or_default().push(AccessPattern {
                             offset,
