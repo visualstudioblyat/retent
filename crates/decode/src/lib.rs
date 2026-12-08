@@ -46,6 +46,7 @@ pub fn decode_function_with_imports(
         return FunctionIr {
             entry: base_address,
             blocks: vec![],
+            jump_tables: vec![],
         };
     }
 
@@ -167,6 +168,7 @@ pub fn decode_function_with_imports(
     FunctionIr {
         entry: base_address,
         blocks,
+        jump_tables: vec![],
     }
 }
 
@@ -174,14 +176,25 @@ pub fn decode_function_with_imports(
 // Decode + block splitting
 // ---------------------------------------------------------------------------
 
-/// Returns (instructions, tail_call_sites) where tail_call_sites contains the
-/// IP of each JMP instruction that was identified as a tail call.
+/// Info about a recovered jump table, keyed by the indirect JMP address.
+struct RawJumpTable {
+    /// Address of the indirect JMP instruction (dispatch).
+    jmp_addr: u64,
+    /// Address of the table in .rodata.
+    table_address: u64,
+    /// Target addresses from the table, in order.
+    targets: Vec<u64>,
+}
+
+/// Returns (instructions, tail_call_sites, jump_tables) where tail_call_sites
+/// contains the IP of each JMP instruction that was identified as a tail call,
+/// and jump_tables contains recovered jump table info.
 fn decode_all(
     bytes: &[u8],
     ip: u64,
     got_names: &std::collections::HashMap<u64, String>,
     known_starts: &BTreeSet<u64>,
-) -> (Vec<Instruction>, BTreeSet<u64>) {
+) -> (Vec<Instruction>, BTreeSet<u64>, Vec<RawJumpTable>) {
     // Recursive descent: only decode reachable instructions starting from ip.
     // Follow conditional/unconditional branches but NOT call targets.
     // Stop at ret/hlt/invalid instructions.
@@ -196,6 +209,8 @@ fn decode_all(
     let mut call_targets: BTreeSet<u64> = BTreeSet::new();
     // Track which JMP instructions are tail calls.
     let mut tail_call_sites: BTreeSet<u64> = BTreeSet::new();
+    // Track recovered jump tables.
+    let mut raw_jump_tables: Vec<RawJumpTable> = Vec::new();
 
     queue.push_back(ip);
 

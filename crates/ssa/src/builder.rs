@@ -822,6 +822,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let result = build(&ir, &layout).unwrap();
         assert_eq!(result.block_count, 1);

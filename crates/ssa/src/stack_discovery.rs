@@ -304,6 +304,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let layout = discover(&ir);
         assert_eq!(layout.slots.len(), 1);
@@ -331,6 +332,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let layout = discover(&ir);
         assert!(layout.slots.is_empty());
@@ -354,6 +356,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let layout = discover(&ir);
         assert_eq!(layout.slots.len(), 1);
@@ -378,6 +381,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let layout = discover(&ir);
         assert!(layout.slots.is_empty());

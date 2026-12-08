@@ -85,11 +85,27 @@ pub struct Block {
     pub exit_regs: Vec<(u8, ValueId)>,
 }
 
+/// A recovered jump table from an indirect branch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JumpTable {
+    /// The block that contains the indirect jmp instruction.
+    pub dispatch_block: BlockId,
+    /// The variable used as the switch index (before the table lookup).
+    pub index_var: ValueId,
+    /// Case target block IDs, in table order (index 0 = case 0, etc.).
+    pub targets: Vec<BlockId>,
+    /// Address of the jump table in .rodata.
+    pub table_address: u64,
+}
+
 /// A function's IR — the full control flow graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FunctionIr {
     pub entry: Address,
     pub blocks: Vec<Block>,
+    /// Jump tables recovered from indirect branches.
+    #[serde(default)]
+    pub jump_tables: Vec<JumpTable>,
 }
 
 impl FunctionIr {

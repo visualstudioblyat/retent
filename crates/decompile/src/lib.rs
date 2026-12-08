@@ -509,8 +509,11 @@ fn build_params_from_sig(
 
     for (slot, ty) in sig.params.iter().enumerate() {
         let var_id = find_arg_value(ctx.ir, slot as u32);
+        let name = sig.param_names.get(slot)
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         params.push(Param {
-            name: String::new(),
+            name,
             ty: ty.clone(),
             var_id,
         });
