@@ -34,9 +34,49 @@ pub fn condense_with_strings_and_frame(
     suppress_prologue_epilogue(func);
     eliminate_dead_stmts(func);
     fold_single_use(func);
+    clamp_expr_depth(func);
     dedup_comments(func);
     suppress_trivial_stmts(func);
     remove_dead_locals(func);
+}
+
+/// Clamp expression depth to prevent stack overflow in recursive walkers.
+/// Expressions deeper than MAX_SAFE_DEPTH get truncated to `Expr::Raw("...")`.
+fn clamp_expr_depth(func: &mut SsaFunction) {
+    const MAX_SAFE_DEPTH: u32 = 12;
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            match stmt {
+                Statement::Assign { expr, .. } => clamp_expr(expr, 0, MAX_SAFE_DEPTH),
+                Statement::Store { addr, value, .. } => {
+                    clamp_expr(addr, 0, MAX_SAFE_DEPTH);
+                    clamp_expr(value, 0, MAX_SAFE_DEPTH);
+                }
+                Statement::Call { args, .. } => {
+                    for arg in args.iter_mut() { clamp_expr(arg, 0, MAX_SAFE_DEPTH); }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn clamp_expr(expr: &mut Expr, depth: u32, max: u32) {
+    if depth >= max {
+        *expr = Expr::Raw("/* deep */".to_string());
+        return;
+    }
+    match expr {
+        Expr::BinOp { lhs, rhs, .. } => {
+            clamp_expr(lhs, depth + 1, max);
+            clamp_expr(rhs, depth + 1, max);
+        }
+        Expr::UnOp { operand, .. } => clamp_expr(operand, depth + 1, max),
+        Expr::Load { addr, .. } => clamp_expr(addr, depth + 1, max),
+        Expr::Cast { expr: e, .. } => clamp_expr(e, depth + 1, max),
+        Expr::Arrow { base, .. } | Expr::Field { base, .. } => clamp_expr(base, depth + 1, max),
+        _ => {}
+    }
 }
 
 /// Remove duplicate comments across the entire function.
@@ -359,7 +399,7 @@ fn resolve_consts_in_expr(expr: &mut Expr, resolve: &dyn Fn(u64) -> Option<Strin
 
 /// If `vN = expr` and vN is used exactly once (as an address in a Store/Load,
 /// or in another Assign), inline `expr` at the use site and delete the def.
-const MAX_FOLD_DEPTH: u32 = 20;
+const MAX_FOLD_DEPTH: u32 = 15;
 
 fn expr_depth(expr: &Expr) -> u32 {
     match expr {
@@ -517,7 +557,7 @@ fn substitute_expr(expr: Expr, defs: &HashMap<VarId, Expr>) -> Expr {
 }
 
 fn substitute_expr_depth(expr: Expr, defs: &HashMap<VarId, Expr>, depth: u32) -> Expr {
-    if depth > 32 { return expr; }
+    if depth > 10 { return expr; }
     match expr {
         Expr::Var(id) => {
             if let Some(replacement) = defs.get(&id) {

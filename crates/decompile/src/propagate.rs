@@ -27,6 +27,11 @@ use retent_types::VarId;
 /// this is rejected and the original definition kept.
 const MAX_DEPTH: u32 = 4;
 
+/// Absolute maximum expression depth in the final output.  Expressions
+/// deeper than this cause stack overflows in the emitter's recursive
+/// formatter.  Checked after each propagation round.
+const MAX_TOTAL_DEPTH: u32 = 15;
+
 /// Maximum number of propagation rounds (convergence safety net).
 const MAX_ROUNDS: usize = 20;
 
@@ -41,9 +46,31 @@ pub fn propagate(func: &mut SsaFunction) {
         if !changed {
             break;
         }
+        // Safety: check if any expression grew too deep.
+        // Deep trees cause stack overflow in the emitter's recursive formatter.
+        if max_expr_depth_in_func(func) > MAX_TOTAL_DEPTH {
+            break;
+        }
     }
     // Final dead-definition sweep.
     remove_dead_defs(func);
+}
+
+/// Find the maximum expression depth across all statements in the function.
+fn max_expr_depth_in_func(func: &SsaFunction) -> u32 {
+    let mut max = 0u32;
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            let d = match stmt {
+                Statement::Assign { expr, .. } => expr_depth(expr),
+                Statement::Store { addr, value, .. } => expr_depth(addr).max(expr_depth(value)),
+                Statement::Call { args, .. } => args.iter().map(|a| expr_depth(a)).max().unwrap_or(0),
+                _ => 0,
+            };
+            if d > max { max = d; }
+        }
+    }
+    max
 }
 
 // ---------------------------------------------------------------------------

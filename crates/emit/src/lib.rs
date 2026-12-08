@@ -50,9 +50,9 @@ struct EmitCtx<'a> {
     func: &'a SsaFunction,
     output: String,
     indent: usize,
+    /// Nesting depth for region emission — prevents stack overflow.
+    region_depth: u32,
     /// Which blocks we've already emitted (for goto-based fallback).
-    /// Reserved for future use: tracking which blocks have been emitted
-    /// during goto-based fallback emission.
     #[allow(dead_code)]
     emitted: Vec<bool>,
     /// Reserved for future use: blocks that are actually targeted by a goto.
@@ -71,6 +71,7 @@ impl<'a> EmitCtx<'a> {
             func,
             output: String::with_capacity(4096),
             indent: 0,
+            region_depth: 0,
             emitted: vec![false; block_count],
             goto_targets,
         }
@@ -366,12 +367,23 @@ impl<'a> EmitCtx<'a> {
         // The structurer uses iterative DFS and iterative goto reduction.
         // Fall back to flat blocks only for very large functions where
         // structuring time would dominate.
-        if self.func.blocks.len() > 270 {
+        if self.func.blocks.len() > 150 {
             self.emit_flat_blocks();
         } else {
-            let regions = structure_cfg(self.func);
-            let regions = reduce_gotos(regions);
-            self.emit_regions(&regions);
+            // Try structured emit; fall back to flat if it overflows.
+            let saved_output = self.output.clone();
+            let saved_indent = self.indent;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let regions = structure_cfg(self.func);
+                let regions = reduce_gotos(regions);
+                self.emit_regions(&regions);
+            }));
+            if result.is_err() {
+                // Stack overflow in structuring/emit — fall back to flat blocks.
+                self.output = saved_output;
+                self.indent = saved_indent;
+                self.emit_flat_blocks();
+            }
         }
         // Fix undefined labels: scan output for goto LN; and ensure LN: exists.
         self.fix_undefined_labels();
@@ -443,6 +455,12 @@ impl<'a> EmitCtx<'a> {
     }
 
     fn emit_region(&mut self, region: &Region) {
+        self.region_depth += 1;
+        if self.region_depth > 150 {
+            self.line("/* ... deeply nested ... */");
+            self.region_depth -= 1;
+            return;
+        }
         match region {
             Region::Block(block_id) => {
                 self.emit_block_body(*block_id);
@@ -494,6 +512,7 @@ impl<'a> EmitCtx<'a> {
                 self.line("continue;");
             }
         }
+        self.region_depth -= 1;
     }
 
     fn emit_if_then_else(

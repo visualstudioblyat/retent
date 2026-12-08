@@ -144,11 +144,12 @@ pub fn decompile_with_strings(
     // Stage 4c: SCCP — sparse conditional constant propagation.
     sccp::propagate(&mut result.inner);
 
-    // Stage 4d: Struct recovery BEFORE propagation — needs base+offset patterns intact.
-    structs::recover(&mut result.inner);
-
-    // Stage 4e: Expression propagation — multi-pass forward substitution.
-    propagate::propagate(&mut result.inner);
+    // Stage 4d/4e: Struct recovery + expression propagation.
+    // Skip on very large functions to avoid stack overflow in recursive expr walkers.
+    if result.inner.blocks.len() <= 200 {
+        structs::recover(&mut result.inner);
+        propagate::propagate(&mut result.inner);
+    }
 
     // Stage 4f: Phi-congruence merging — out-of-SSA translation.
     // Merge SSA versions that are connected through phi nodes into single

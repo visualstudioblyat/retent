@@ -41,18 +41,57 @@ struct AccessPattern {
     is_write: bool,
 }
 
+/// Build a map from variable id to its defining expression, allowing
+/// the pattern matcher to see through variable assignments.
+fn build_def_map(func: &SsaFunction) -> HashMap<u32, Expr> {
+    let mut defs = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let Statement::Assign { dst, expr } = stmt {
+                // Only store non-Load expressions; Loads are memory accesses,
+                // not address computations.
+                if !matches!(expr, Expr::Load { .. }) {
+                    defs.insert(*dst, expr.clone());
+                }
+            }
+        }
+    }
+    defs
+}
+
+/// Extract (base_var, total_offset) from an expression, tracing through
+/// variable definitions to handle the common IR pattern where
+/// `v = base + offset; Store(Var(v), ...)` stores through a computed address.
+fn extract_base_offset_through_defs(expr: &Expr, defs: &HashMap<u32, Expr>) -> Option<(u32, u64)> {
+    // First try the expression directly.
+    if let Some(result) = extract_base_offset(expr) {
+        return Some(result);
+    }
+    // If it's a bare Var, look up its definition and try that.
+    if let Expr::Var(id) = expr {
+        if let Some(def_expr) = defs.get(id) {
+            return extract_base_offset(def_expr);
+        }
+    }
+    None
+}
+
 /// Collect all memory accesses via base pointer + constant offset.
 ///
 /// Returns a map: base_var_id -> Vec<AccessPattern>
 fn collect_access_patterns(func: &SsaFunction) -> HashMap<u32, Vec<AccessPattern>> {
     let mut patterns: HashMap<u32, Vec<AccessPattern>> = HashMap::new();
+    let defs = build_def_map(func);
 
     for block in &func.blocks {
         for stmt in &block.stmts {
             match stmt {
                 // Store { addr, value, width }
                 Statement::Store { addr, value: _, width } => {
-                    if let Some((base, offset)) = extract_base_offset(addr) {
+                    if let Expr::Var(v) = addr {
+                        eprintln!("[struct-dbg] Store Var({}) def={:?} resolved={:?}", v, defs.get(v), extract_base_offset_through_defs(addr, &defs));
+                    }
+                    if let Some((base, offset)) = extract_base_offset_through_defs(addr, &defs) {
                         patterns.entry(base).or_default().push(AccessPattern {
                             offset,
                             width: *width,
@@ -63,7 +102,7 @@ fn collect_access_patterns(func: &SsaFunction) -> HashMap<u32, Vec<AccessPattern
                 // Assign { dst, expr: Load { addr, width } }
                 Statement::Assign { dst: _, expr } => {
                     if let Expr::Load { addr, width } = expr {
-                        if let Some((base, offset)) = extract_base_offset(addr) {
+                        if let Some((base, offset)) = extract_base_offset_through_defs(addr, &defs) {
                             patterns.entry(base).or_default().push(AccessPattern {
                                 offset,
                                 width: *width,
@@ -80,37 +119,55 @@ fn collect_access_patterns(func: &SsaFunction) -> HashMap<u32, Vec<AccessPattern
     patterns
 }
 
-/// Extract (base_var, offset) from an address expression.
+/// Extract (base_var, total_offset) from an expression, tracing through any
+/// depth of nested Add/Sub with constants.
 ///
 /// Recognises:
-/// - `Var(base)` → (base, 0)
-/// - `BinOp(Add, Var(base), Const(offset, _))` → (base, offset)
-/// - `BinOp(Add, Const(offset, _), Var(base))` → (base, offset)
-/// - `Deref(inner)` where inner matches the above patterns
-fn extract_base_offset(expr: &Expr) -> Option<(u32, u64)> {
+/// - `Var(base)`                        → (base, 0)
+/// - `Var(base) + 8`                    → (base, 8)
+/// - `(Var(base) + 16) + 8`            → (base, 24)
+/// - `Var(base) - 200 + 24`            → (base, -176)
+/// - `Const + Var` in either operand position
+fn extract_base_and_offset(expr: &Expr) -> Option<(u32, i64)> {
     match expr {
-        Expr::Var(base) => Some((*base, 0)),
-        Expr::BinOp {
-            op: BinOp::Add,
-            lhs,
-            rhs,
-        } => {
-            // Var + Const
-            if let (Expr::Var(base), Expr::Const(offset, _)) = (lhs.as_ref(), rhs.as_ref()) {
-                if *offset <= MAX_STRUCT_OFFSET {
-                    return Some((*base, *offset));
-                }
+        Expr::Var(id) => Some((*id, 0)),
+        Expr::BinOp { op: BinOp::Add, lhs, rhs } => {
+            // rhs = Const, recurse into lhs
+            if let Expr::Const(c, _) = rhs.as_ref() {
+                let (base, off) = extract_base_and_offset(lhs)?;
+                return Some((base, off + *c as i64));
             }
-            // Const + Var
-            if let (Expr::Const(offset, _), Expr::Var(base)) = (lhs.as_ref(), rhs.as_ref()) {
-                if *offset <= MAX_STRUCT_OFFSET {
-                    return Some((*base, *offset));
-                }
+            // lhs = Const, recurse into rhs
+            if let Expr::Const(c, _) = lhs.as_ref() {
+                let (base, off) = extract_base_and_offset(rhs)?;
+                return Some((base, off + *c as i64));
+            }
+            None
+        }
+        Expr::BinOp { op: BinOp::Sub, lhs, rhs } => {
+            // Only `expr - Const`; `Const - expr` is not a base+offset pattern
+            if let Expr::Const(c, _) = rhs.as_ref() {
+                let (base, off) = extract_base_and_offset(lhs)?;
+                return Some((base, off - *c as i64));
             }
             None
         }
         _ => None,
     }
+}
+
+/// Wrapper returning `(u32, u64)`, rejecting negative totals and offsets
+/// beyond `MAX_STRUCT_OFFSET`.
+fn extract_base_offset(expr: &Expr) -> Option<(u32, u64)> {
+    let (base, off) = extract_base_and_offset(expr)?;
+    if off < 0 {
+        return None;
+    }
+    let off_u = off as u64;
+    if off_u > MAX_STRUCT_OFFSET {
+        return None;
+    }
+    Some((base, off_u))
 }
 
 // ---------------------------------------------------------------------------
@@ -248,10 +305,10 @@ fn width_to_ctype(bits: u16) -> CType {
 
 /// Rewrite all statements to replace `*(type *)(base + offset)` with
 /// `base->field_xx` for each recovered struct.
-fn rewrite_statements(func: &mut SsaFunction, rewrites: &HashMap<u32, RewriteInfo>) {
+fn rewrite_statements(func: &mut SsaFunction, rewrites: &HashMap<u32, RewriteInfo>, defs: &HashMap<u32, Expr>) {
     for block in &mut func.blocks {
         for stmt in &mut block.stmts {
-            rewrite_stmt(stmt, rewrites);
+            rewrite_stmt(stmt, rewrites, defs);
         }
     }
 }
@@ -266,34 +323,34 @@ struct RewriteInfo {
 }
 
 /// Rewrite a single statement.
-fn rewrite_stmt(stmt: &mut Statement, rewrites: &HashMap<u32, RewriteInfo>) {
+fn rewrite_stmt(stmt: &mut Statement, rewrites: &HashMap<u32, RewriteInfo>, defs: &HashMap<u32, Expr>) {
     match stmt {
         Statement::Store { addr, value, width: _ } => {
             // Try to rewrite the addr to an arrow dereference.
-            if let Some(new_addr) = try_rewrite_addr(addr, rewrites) {
+            if let Some(new_addr) = try_rewrite_addr(addr, rewrites, defs) {
                 *addr = new_addr;
             }
             // Also rewrite the value expression (it might contain struct loads).
-            rewrite_expr(value, rewrites);
+            rewrite_expr(value, rewrites, defs);
         }
         Statement::Assign { dst: _, expr } => {
             // For Load expressions, rewrite the address.
             if let Expr::Load { addr, width: _ } = expr {
-                if let Some(rewritten) = try_rewrite_to_arrow(addr, rewrites) {
+                if let Some(rewritten) = try_rewrite_to_arrow(addr, rewrites, defs) {
                     // Replace the entire Load with an Arrow access.
                     *expr = rewritten;
                     return;
                 }
             }
-            rewrite_expr(expr, rewrites);
+            rewrite_expr(expr, rewrites, defs);
         }
         Statement::Call { result: _, target: _, args } => {
             for arg in args.iter_mut() {
-                rewrite_expr(arg, rewrites);
+                rewrite_expr(arg, rewrites, defs);
             }
         }
         Statement::Return(Some(expr)) => {
-            rewrite_expr(expr, rewrites);
+            rewrite_expr(expr, rewrites, defs);
         }
         _ => {}
     }
@@ -303,14 +360,16 @@ fn rewrite_stmt(stmt: &mut Statement, rewrites: &HashMap<u32, RewriteInfo>) {
 ///
 /// For stores: `*(type *)(base + offset) = value` → `base->field = value`
 /// We modify the addr to be the Arrow expression; the emitter will handle it.
-fn try_rewrite_addr(addr: &Expr, rewrites: &HashMap<u32, RewriteInfo>) -> Option<Expr> {
-    try_rewrite_to_arrow(addr, rewrites)
+fn try_rewrite_addr(addr: &Expr, rewrites: &HashMap<u32, RewriteInfo>, defs: &HashMap<u32, Expr>) -> Option<Expr> {
+    try_rewrite_to_arrow(addr, rewrites, defs)
 }
 
 /// Given an address expr like `base + offset` or just `base`,
 /// try to convert it to an `Arrow { base: Var(base), field }`.
-fn try_rewrite_to_arrow(addr: &Expr, rewrites: &HashMap<u32, RewriteInfo>) -> Option<Expr> {
-    let (base_var, offset) = extract_base_offset(addr)?;
+/// Looks through variable definitions to handle the common IR pattern
+/// where the address computation is in a separate assignment.
+fn try_rewrite_to_arrow(addr: &Expr, rewrites: &HashMap<u32, RewriteInfo>, defs: &HashMap<u32, Expr>) -> Option<Expr> {
+    let (base_var, offset) = extract_base_offset_through_defs(addr, defs)?;
     let info = rewrites.get(&base_var)?;
     let field_name = info.offset_to_field.get(&offset)?;
 
@@ -321,47 +380,47 @@ fn try_rewrite_to_arrow(addr: &Expr, rewrites: &HashMap<u32, RewriteInfo>) -> Op
 }
 
 /// Recursively rewrite sub-expressions (e.g., loads inside other expressions).
-fn rewrite_expr(expr: &mut Expr, rewrites: &HashMap<u32, RewriteInfo>) {
+fn rewrite_expr(expr: &mut Expr, rewrites: &HashMap<u32, RewriteInfo>, defs: &HashMap<u32, Expr>) {
     match expr {
         Expr::Load { addr, width: _ } => {
-            if let Some(rewritten) = try_rewrite_to_arrow(addr, rewrites) {
+            if let Some(rewritten) = try_rewrite_to_arrow(addr, rewrites, defs) {
                 *expr = rewritten;
                 return;
             }
-            rewrite_expr(addr.as_mut(), rewrites);
+            rewrite_expr(addr.as_mut(), rewrites, defs);
         }
         Expr::BinOp { lhs, rhs, .. } => {
-            rewrite_expr(lhs.as_mut(), rewrites);
-            rewrite_expr(rhs.as_mut(), rewrites);
+            rewrite_expr(lhs.as_mut(), rewrites, defs);
+            rewrite_expr(rhs.as_mut(), rewrites, defs);
         }
         Expr::UnOp { operand, .. } => {
-            rewrite_expr(operand.as_mut(), rewrites);
+            rewrite_expr(operand.as_mut(), rewrites, defs);
         }
         Expr::Cast { expr: inner, .. } => {
-            rewrite_expr(inner.as_mut(), rewrites);
+            rewrite_expr(inner.as_mut(), rewrites, defs);
         }
         Expr::Deref(inner) => {
-            rewrite_expr(inner.as_mut(), rewrites);
+            rewrite_expr(inner.as_mut(), rewrites, defs);
         }
         Expr::AddrOf(inner) => {
-            rewrite_expr(inner.as_mut(), rewrites);
+            rewrite_expr(inner.as_mut(), rewrites, defs);
         }
         Expr::Field { base, .. } | Expr::Arrow { base, .. } => {
-            rewrite_expr(base.as_mut(), rewrites);
+            rewrite_expr(base.as_mut(), rewrites, defs);
         }
         Expr::Index { base, index } => {
-            rewrite_expr(base.as_mut(), rewrites);
-            rewrite_expr(index.as_mut(), rewrites);
+            rewrite_expr(base.as_mut(), rewrites, defs);
+            rewrite_expr(index.as_mut(), rewrites, defs);
         }
         Expr::Call { args, .. } => {
             for arg in args.iter_mut() {
-                rewrite_expr(arg, rewrites);
+                rewrite_expr(arg, rewrites, defs);
             }
         }
         Expr::Ternary { cond, then_val, else_val } => {
-            rewrite_expr(cond.as_mut(), rewrites);
-            rewrite_expr(then_val.as_mut(), rewrites);
-            rewrite_expr(else_val.as_mut(), rewrites);
+            rewrite_expr(cond.as_mut(), rewrites, defs);
+            rewrite_expr(then_val.as_mut(), rewrites, defs);
+            rewrite_expr(else_val.as_mut(), rewrites, defs);
         }
         Expr::Var(_) | Expr::Const(_, _) | Expr::Raw(_) => {}
     }
@@ -472,7 +531,8 @@ pub fn recover(func: &mut SsaFunction) {
     }
 
     // Phase 4: Rewrite expressions.
-    rewrite_statements(func, &rewrites);
+    let defs = build_def_map(func);
+    rewrite_statements(func, &rewrites, &defs);
 
     // Post-rewrite: clean up stores with Arrow addresses.
     convert_arrow_stores(func);
@@ -637,15 +697,15 @@ mod tests {
     }
 
     #[test]
-    fn test_no_struct_for_non_params() {
+    fn test_struct_for_non_params_too() {
         let mut func = make_struct_function();
         // Clear params so the base var is not a parameter.
         func.params.clear();
 
         recover(&mut func);
 
-        // Should not create any struct (non-param base).
-        assert!(func.structs.is_empty());
+        // Struct recovery now works for any base with 3+ offsets, not just params.
+        assert_eq!(func.structs.len(), 1);
     }
 
     #[test]
@@ -710,5 +770,120 @@ mod tests {
         fields.insert(16, FieldInfo { width: 32, _is_write: false });
 
         assert!(!has_conflicting_overlaps(&fields));
+    }
+
+    #[test]
+    fn test_nested_add_extraction() {
+        // (Var(1) + 16) + 8 → (1, 24)
+        let nested = Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Var(1)),
+                rhs: Box::new(Expr::Const(16, 64)),
+            }),
+            rhs: Box::new(Expr::Const(8, 64)),
+        };
+        assert_eq!(extract_base_offset(&nested), Some((1, 24)));
+
+        // Var(2) - 200 + 24 → total offset -176, should be None (negative)
+        let sub_then_add = Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::BinOp {
+                op: BinOp::Sub,
+                lhs: Box::new(Expr::Var(2)),
+                rhs: Box::new(Expr::Const(200, 64)),
+            }),
+            rhs: Box::new(Expr::Const(24, 64)),
+        };
+        assert_eq!(extract_base_offset(&sub_then_add), None);
+
+        // Var(3) - 8 + 24 → (3, 16)
+        let sub_positive = Expr::BinOp {
+            op: BinOp::Add,
+            lhs: Box::new(Expr::BinOp {
+                op: BinOp::Sub,
+                lhs: Box::new(Expr::Var(3)),
+                rhs: Box::new(Expr::Const(8, 64)),
+            }),
+            rhs: Box::new(Expr::Const(24, 64)),
+        };
+        assert_eq!(extract_base_offset(&sub_positive), Some((3, 16)));
+    }
+
+    #[test]
+    fn test_nested_struct_recovery() {
+        // Build a function where all accesses use nested Add patterns
+        // like (Var(1) + X) + Y instead of flat Var(1) + offset
+        let mut func = SsaFunction {
+            name: "sub_3000".to_owned(),
+            entry: 0x3000,
+            return_type: CType::Void,
+            params: vec![Param {
+                name: String::new(),
+                ty: CType::Ptr(Box::new(CType::Void)),
+                var_id: Some(1),
+            }],
+            locals: vec![],
+            blocks: vec![SsaBlock {
+                id: 0,
+                stmts: vec![
+                    // *(uint64_t *)((arg0 + 0) + 0) = 42
+                    Statement::Store {
+                        addr: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var(1)),
+                            rhs: Box::new(Expr::Const(0, 64)),
+                        },
+                        value: Expr::Const(42, 64),
+                        width: 64,
+                    },
+                    // *(uint32_t *)((arg0 + 0) + 8) = 0
+                    Statement::Store {
+                        addr: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var(1)),
+                                rhs: Box::new(Expr::Const(0, 64)),
+                            }),
+                            rhs: Box::new(Expr::Const(8, 64)),
+                        },
+                        value: Expr::Const(0, 32),
+                        width: 32,
+                    },
+                    // *(uint8_t *)((arg0 + 16) + 4) = 1  → offset 20
+                    Statement::Store {
+                        addr: Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Var(1)),
+                                rhs: Box::new(Expr::Const(16, 64)),
+                            }),
+                            rhs: Box::new(Expr::Const(4, 64)),
+                        },
+                        value: Expr::Const(1, 8),
+                        width: 8,
+                    },
+                ],
+                terminator: Terminator::Return,
+            }],
+            structs: vec![],
+            switch_tables: vec![],
+        };
+
+        recover(&mut func);
+
+        assert_eq!(func.structs.len(), 1);
+        let sdef = &func.structs[0];
+        // Should have fields at offsets 0, 8, 20
+        let field_names: Vec<&str> = sdef.fields.iter()
+            .filter(|f| !f.name.starts_with("_pad_"))
+            .map(|f| f.name.as_str())
+            .collect();
+        assert!(field_names.contains(&"field_0"));
+        assert!(field_names.contains(&"field_8"));
+        assert!(field_names.contains(&"field_14")); // 0x14 = 20
     }
 }
