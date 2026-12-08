@@ -16,8 +16,11 @@ use retent_types::{ValueId, Variable};
 
 use super::{StackLayout, StackSlot};
 
-/// Convention: an Arg effect with operands[0] == 0 is the frame pointer.
-pub const FRAME_POINTER_ARG: u32 = 0;
+/// Convention: an Arg effect with operands[0] == STACK_POINTER_ARG_INDEX
+/// is the stack pointer. In SysV AMD64, the decoder emits registers as:
+///   Arg(0)=RDI, Arg(1)=RSI, Arg(2)=RDX, Arg(3)=RCX,
+///   Arg(4)=R8, Arg(5)=R9, Arg(6)=RSP
+pub const FRAME_POINTER_ARG: u32 = 6;
 
 /// Scan a function's IR and discover non-overlapping stack slots.
 pub fn discover(ir: &FunctionIr) -> StackLayout {
@@ -79,12 +82,12 @@ fn build_value_index(ir: &FunctionIr) -> HashMap<ValueId, Effect> {
     map
 }
 
-/// Try to resolve an address ValueId to (frame_offset, access_width).
+/// Try to resolve an address ValueId to a constant frame-pointer offset.
 ///
-/// Traces through the value chain looking for one of:
-///   - Arg(FRAME_POINTER) + Const(offset)   => (offset, width)
-///   - Arg(FRAME_POINTER) - Const(offset)   => (-offset, width)
-///   - Arg(FRAME_POINTER)                   => (0, width)
+/// Recursively traces through Add/Sub chains looking for:
+///   - Arg(FRAME_POINTER)                           => offset 0
+///   - Arg(FRAME_POINTER) +/- Const                 => one-step offset
+///   - (fp-relative expr) +/- Const                 => multi-step offset
 ///
 /// Returns None if the address is not a constant frame-pointer offset.
 fn trace_to_frame_offset(
@@ -92,38 +95,62 @@ fn trace_to_frame_offset(
     addr: ValueId,
     access_width: u16,
 ) -> Option<(i64, u16)> {
-    let eff = index.get(&addr)?;
     let width_bytes = access_width / 8;
     if !matches!(width_bytes, 1 | 2 | 4 | 8 | 16) {
         return None;
     }
+    trace_fp_offset(index, addr, 0).map(|off| (off, width_bytes))
+}
+
+/// Recursively trace a value to a frame-pointer-relative constant offset.
+/// `depth` limits recursion to prevent infinite loops.
+fn trace_fp_offset(
+    index: &HashMap<ValueId, Effect>,
+    val: ValueId,
+    depth: u8,
+) -> Option<i64> {
+    if depth > 8 {
+        return None;
+    }
+    let eff = index.get(&val)?;
 
     match eff.opcode {
-        // Direct frame pointer access: load/store at [fp+0]
-        Opcode::Arg if eff.operands[0] == FRAME_POINTER_ARG => Some((0, width_bytes)),
+        Opcode::Arg if eff.operands[0] == FRAME_POINTER_ARG => Some(0),
 
-        // fp + constant
         Opcode::Add => {
-            let left = index.get(&eff.operands[0])?;
-            let right = index.get(&eff.operands[1])?;
-            if is_frame_pointer(left) && right.opcode == Opcode::Const {
-                Some((const_value(right), width_bytes))
-            } else if is_frame_pointer(right) && left.opcode == Opcode::Const {
-                Some((const_value(left), width_bytes))
-            } else {
-                None
+            let left_eff = index.get(&eff.operands[0]);
+            let right_eff = index.get(&eff.operands[1]);
+
+            // (fp-relative) + Const
+            if let Some(re) = right_eff {
+                if re.opcode == Opcode::Const {
+                    if let Some(base) = trace_fp_offset(index, eff.operands[0], depth + 1) {
+                        return Some(base + const_value(re));
+                    }
+                }
             }
+            // Const + (fp-relative)
+            if let Some(le) = left_eff {
+                if le.opcode == Opcode::Const {
+                    if let Some(base) = trace_fp_offset(index, eff.operands[1], depth + 1) {
+                        return Some(const_value(le) + base);
+                    }
+                }
+            }
+            None
         }
 
-        // fp - constant
         Opcode::Sub => {
-            let left = index.get(&eff.operands[0])?;
-            let right = index.get(&eff.operands[1])?;
-            if is_frame_pointer(left) && right.opcode == Opcode::Const {
-                Some((-const_value(right), width_bytes))
-            } else {
-                None
+            let right_eff = index.get(&eff.operands[1]);
+            // (fp-relative) - Const
+            if let Some(re) = right_eff {
+                if re.opcode == Opcode::Const {
+                    if let Some(base) = trace_fp_offset(index, eff.operands[0], depth + 1) {
+                        return Some(base - const_value(re));
+                    }
+                }
             }
+            None
         }
 
         _ => None,

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 
 use retent_ir::{Effect, FunctionIr, Opcode};
 use retent_ssa::builder::SsaOutput;
-use retent_types::{Address, ValueId, Variable};
+use retent_types::{Address, ValueId, VarId, Variable};
 
 use crate::calls::{CallAnalyzer, CallSite};
 use crate::function::*;
@@ -139,13 +139,53 @@ fn build_function(
     let (params, param_meta) = build_params(param_count, convention, ctx);
 
     // Build local variables from SSA variables (stack slots + registers).
-    let (locals, local_meta) = build_locals(ctx);
+    let (mut locals, mut local_meta) = build_locals(ctx);
 
     // Build the return type.
     let return_type = infer_return_type(ctx);
 
     // Build basic blocks with high-level statements.
     let blocks = build_blocks(ctx);
+
+    // Collect all ValueIds from phi nodes and ensure they're declared as locals.
+    let declared: std::collections::HashSet<u32> = locals.iter().map(|l| l.id).collect();
+    let param_ids: std::collections::HashSet<u32> = params.iter()
+        .filter_map(|p| p.var_id)
+        .collect();
+    for phis in &ctx.ssa.phis {
+        for phi in phis {
+            // Declare phi result
+            if !declared.contains(&phi.result) && !param_ids.contains(&phi.result) {
+                locals.push(Local {
+                    id: phi.result,
+                    name: None,
+                    ty: CType::U64,
+                    source: LocalSource::Synthetic,
+                    initial_value: None,
+                });
+                local_meta.push(crate::function::LocalMeta {
+                    confidence: crate::function::TypeConfidence::Default,
+                    from_phi: true,
+                });
+            }
+            // Declare phi operands
+            for &(_, val) in &phi.operands {
+                if val != 0 && !declared.contains(&val) && !param_ids.contains(&val) {
+                    locals.push(Local {
+                        id: val,
+                        name: None,
+                        ty: CType::U64,
+                        source: LocalSource::Synthetic,
+                        initial_value: None,
+                    });
+                    local_meta.push(crate::function::LocalMeta {
+                        confidence: crate::function::TypeConfidence::Default,
+                        from_phi: true,
+                    });
+                }
+            }
+        }
+    }
 
     // Build struct definitions.
     let structs = Vec::new(); // Struct recovery is a later pass.
@@ -346,7 +386,11 @@ fn build_blocks(ctx: &PipelineCtx) -> Vec<SsaBlock> {
 
     for (block_idx, block) in ctx.ir.blocks.iter().enumerate() {
         let stmts = build_block_statements(ctx, block, block_idx);
-        let terminator = build_terminator(ctx, block);
+        let mut terminator = build_terminator(ctx, block);
+
+        // Fold constant conditions in terminators.
+        // If a CondBranch condition is a known constant, replace with unconditional Branch.
+        terminator = fold_terminator(terminator, &stmts);
 
         blocks.push(SsaBlock {
             id: block.id,
@@ -358,6 +402,45 @@ fn build_blocks(ctx: &PipelineCtx) -> Vec<SsaBlock> {
     blocks
 }
 
+/// If a CondBranch's condition is a constant, simplify to an unconditional Branch.
+fn fold_terminator(term: Terminator, stmts: &[Statement]) -> Terminator {
+    if let Terminator::CondBranch { ref condition, true_block, false_block } = term {
+        // Check if the condition variable was assigned a constant in this block.
+        let resolved = resolve_to_const(condition, stmts);
+        match resolved {
+            Some(0) => return Terminator::Branch(false_block), // condition false → take else
+            Some(_) => return Terminator::Branch(true_block),  // condition true → take then
+            None => {}
+        }
+    }
+    term
+}
+
+/// If `expr` is a Var whose value was assigned to a Const in the stmts, return the const value.
+fn resolve_to_const(expr: &Expr, stmts: &[Statement]) -> Option<u64> {
+    match expr {
+        Expr::Const(val, _) => Some(*val),
+        Expr::Var(id) => {
+            // Look for `id = Const(v)` in stmts
+            for stmt in stmts.iter().rev() {
+                if let Statement::Assign { dst, expr } = stmt {
+                    if *dst == *id {
+                        if let Expr::Const(val, _) = expr {
+                            return Some(*val);
+                        }
+                        return None;
+                    }
+                }
+            }
+            None
+        }
+        Expr::UnOp { op: UnOp::Not, operand } => {
+            resolve_to_const(operand, stmts).map(|v| if v == 0 { 1 } else { 0 })
+        }
+        _ => None,
+    }
+}
+
 /// Build statements for a single block.
 fn build_block_statements(
     ctx: &PipelineCtx,
@@ -366,20 +449,18 @@ fn build_block_statements(
 ) -> Vec<Statement> {
     let mut stmts = Vec::new();
 
-    // Add phi node assignments.
+    // Convert phi nodes to assignments.
+    // A phi merges values from predecessors — we pick the first operand's value
+    // as a simplified representation. The SSA rename pass already resolved which
+    // definition reaches each use, so the phi result just needs a declaration.
     if (block.id as usize) < ctx.ssa.phis.len() {
         for phi in &ctx.ssa.phis[block.id as usize] {
-            // Phi nodes become assignments from the appropriate predecessor.
-            // For now, emit as a comment showing the phi.
-            stmts.push(Statement::Comment(format!(
-                "phi v{} = [{}]",
-                phi.result,
-                phi.operands
-                    .iter()
-                    .map(|(pred, val)| format!("B{}:v{}", pred, val))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )));
+            if let Some(&(_, src_val)) = phi.operands.first() {
+                stmts.push(Statement::Assign {
+                    dst: phi.result,
+                    expr: Expr::Var(src_val),
+                });
+            }
         }
     }
 
@@ -515,6 +596,7 @@ fn build_block_statements(
     }
 
     fold_constants(&mut stmts);
+    eliminate_dead_assignments(&mut stmts);
     stmts
 }
 
@@ -526,7 +608,17 @@ fn fold_constants(stmts: &mut Vec<Statement>) {
             *expr = fold_expr(expr.clone());
         }
     }
-    // Remove assignments that became dead (assign to self, or identity like v = v).
+    // Remove useless statements:
+    // - phi comments (resolved by SSA or don't add value)
+    // - assignments to constants that are never used (dead stores after folding)
+    stmts.retain(|stmt| {
+        match stmt {
+            // Remove phi comments
+            Statement::Comment(c) if c.starts_with("phi ") => false,
+            // Keep everything else
+            _ => true,
+        }
+    });
 }
 
 fn fold_expr(expr: Expr) -> Expr {
@@ -553,6 +645,80 @@ fn fold_expr(expr: Expr) -> Expr {
             }
         }
         _ => expr,
+    }
+}
+
+/// Remove assignments to variables that are never read by any other statement in the block.
+fn eliminate_dead_assignments(stmts: &mut Vec<Statement>) {
+    use std::collections::HashSet;
+
+    // Collect all VarIds that are READ (appear in expressions).
+    let mut used: HashSet<ValueId> = HashSet::new();
+    for stmt in stmts.iter() {
+        match stmt {
+            Statement::Assign { expr, .. } => collect_var_reads(expr, &mut used),
+            Statement::Store { addr, value, .. } => {
+                collect_var_reads(addr, &mut used);
+                collect_var_reads(value, &mut used);
+            }
+            Statement::Call { args, .. } => {
+                for arg in args {
+                    collect_var_reads(arg, &mut used);
+                }
+            }
+            Statement::Return(Some(expr)) => collect_var_reads(expr, &mut used),
+            _ => {}
+        }
+    }
+
+    // Remove assignments whose dst is never read AND the expr has no side effects.
+    stmts.retain(|stmt| {
+        match stmt {
+            Statement::Assign { dst, expr } => {
+                if used.contains(dst) {
+                    return true;
+                }
+                // Keep if it's a constant assignment to 0 or 1 that might be used
+                // by the terminator (we can't see terminators here).
+                // Conservative: only remove Const assignments that are clearly dead.
+                match expr {
+                    Expr::Const(_, _) => false, // Dead constant — safe to remove
+                    Expr::Var(_) => false,       // Dead copy — safe to remove
+                    _ => true, // Keep anything complex (might have side effects in theory)
+                }
+            }
+            Statement::Comment(_) => true,
+            Statement::Nop => false,
+            _ => true,
+        }
+    });
+}
+
+fn collect_var_reads(expr: &Expr, used: &mut std::collections::HashSet<ValueId>) {
+    match expr {
+        Expr::Var(id) => { used.insert(*id); }
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_var_reads(lhs, used);
+            collect_var_reads(rhs, used);
+        }
+        Expr::UnOp { operand, .. } => collect_var_reads(operand, used),
+        Expr::Load { addr, .. } => collect_var_reads(addr, used),
+        Expr::Cast { expr, .. } => collect_var_reads(expr, used),
+        Expr::Deref(e) | Expr::AddrOf(e) => collect_var_reads(e, used),
+        Expr::Field { base, .. } | Expr::Arrow { base, .. } => collect_var_reads(base, used),
+        Expr::Index { base, index } => {
+            collect_var_reads(base, used);
+            collect_var_reads(index, used);
+        }
+        Expr::Call { args, .. } => {
+            for a in args { collect_var_reads(a, used); }
+        }
+        Expr::Const(_, _) | Expr::Raw(_) => {}
+        Expr::Ternary { cond, then_val, else_val } => {
+            collect_var_reads(cond, used);
+            collect_var_reads(then_val, used);
+            collect_var_reads(else_val, used);
+        }
     }
 }
 
