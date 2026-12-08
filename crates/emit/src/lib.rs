@@ -251,21 +251,24 @@ impl<'a> EmitCtx<'a> {
     // -- 1. Struct definitions ----------------------------------------------
 
     fn emit_struct_defs(&mut self) {
+        let mut seen = std::collections::HashSet::new();
         for s in &self.func.structs {
-            self.emit_struct(s);
-            self.blank();
+            if seen.insert(s.name.clone()) {
+                self.emit_struct(s);
+                self.blank();
+            }
         }
     }
 
     fn emit_struct(&mut self, s: &StructDef) {
         let _ = writeln!(self.output, "struct {} {{", s.name);
         for field in &s.fields {
-            let _ = writeln!(
-                self.output,
-                "    {} {};",
-                format_ctype(&field.ty),
-                field.name,
-            );
+            // C array syntax: type name[size], not type[size] name
+            if let CType::Array(inner, size) = &field.ty {
+                let _ = writeln!(self.output, "    {} {}[{}];", format_ctype(inner), field.name, size);
+            } else {
+                let _ = writeln!(self.output, "    {} {};", format_ctype(&field.ty), field.name);
+            }
         }
         self.output.push_str("};\n");
     }
