@@ -32,7 +32,11 @@ use retent_types::{BlockId, ValueId};
 /// The decoder splits the byte stream into basic blocks by following
 /// control flow, then emits IR effects for each block.
 pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
-    let instructions = decode_all(bytes, base_address);
+    decode_function_with_imports(bytes, base_address, &std::collections::HashMap::new())
+}
+
+pub fn decode_function_with_imports(bytes: &[u8], base_address: u64, got_names: &std::collections::HashMap<u64, String>) -> FunctionIr {
+    let instructions = decode_all(bytes, base_address, got_names);
     if instructions.is_empty() {
         return FunctionIr {
             entry: base_address,
@@ -137,7 +141,7 @@ pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
 // Decode + block splitting
 // ---------------------------------------------------------------------------
 
-fn decode_all(bytes: &[u8], ip: u64) -> Vec<Instruction> {
+fn decode_all(bytes: &[u8], ip: u64, got_names: &std::collections::HashMap<u64, String>) -> Vec<Instruction> {
     // Recursive descent: only decode reachable instructions starting from ip.
     // Follow conditional/unconditional branches but NOT call targets.
     // Stop at ret/hlt/invalid instructions.
@@ -187,7 +191,10 @@ fn decode_all(bytes: &[u8], ip: u64) -> Vec<Instruction> {
                 FlowControl::IndirectBranch => break, // Can't follow — stop
                 FlowControl::Call | FlowControl::IndirectCall => {
                     // DON'T follow call targets — they're different functions.
-                    // Just continue to the next instruction (fall-through after call).
+                    // But if it's a noreturn call, stop decoding (no fall-through).
+                    if is_noreturn_call_with_got(&ins, got_names) {
+                        break;
+                    }
                 }
                 _ => {} // Sequential — keep going
             }
@@ -245,6 +252,34 @@ fn near_target(ins: &Instruction) -> Option<u64> {
         }
     }
     None
+}
+
+/// Check if a call instruction targets a known noreturn function.
+/// Works for both direct calls and indirect calls through GOT.
+const NORETURN_FUNCTIONS: &[&str] = &[
+    "__assert_fail", "abort", "exit", "_exit", "_Exit",
+    "__stack_chk_fail", "__fortify_fail", "__chk_fail",
+    "err", "errx", "__assert_perror_fail", "__assert",
+    "longjmp", "siglongjmp", "__longjmp_chk",
+];
+
+fn is_noreturn_call_with_got(ins: &Instruction, got_names: &std::collections::HashMap<u64, String>) -> bool {
+    if ins.op_count() < 1 { return false; }
+    // For indirect calls via GOT: call *[rip + disp]
+    // iced-x86 computes the absolute address as the memory displacement
+    if ins.op_kind(0) == OpKind::Memory && ins.memory_base() == Register::RIP {
+        let got_addr = ins.memory_displacement64();
+        if let Some(name) = got_names.get(&got_addr) {
+            return NORETURN_FUNCTIONS.iter().any(|&nr| name == nr);
+        }
+    }
+    // For direct calls
+    if let Some(target) = near_target(ins) {
+        if let Some(name) = got_names.get(&target) {
+            return NORETURN_FUNCTIONS.iter().any(|&nr| name == nr);
+        }
+    }
+    false
 }
 
 /// Determine successor block IDs from the last instruction in a block.

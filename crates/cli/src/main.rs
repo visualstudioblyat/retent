@@ -43,7 +43,7 @@ fn real_main() -> anyhow::Result<()> {
     let code = &file_bytes[section_start + entry_offset..section_end];
 
     // 4. Decode to IR
-    let ir = retent_decode::decode_function(code, entry);
+    let ir = retent_decode::decode_function_with_imports(code, entry, &binary.plt_map);
     eprintln!("[decode]    {} blocks, {} effects", ir.block_count(), ir.effect_count());
 
     // 5. Stack discovery
