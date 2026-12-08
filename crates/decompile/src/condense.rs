@@ -407,6 +407,11 @@ fn count_reads_in_terminator(term: &retent_emit::Terminator, counts: &mut HashMa
 }
 
 fn substitute_expr(expr: Expr, defs: &HashMap<VarId, Expr>) -> Expr {
+    substitute_expr_depth(expr, defs, 0)
+}
+
+fn substitute_expr_depth(expr: Expr, defs: &HashMap<VarId, Expr>, depth: u32) -> Expr {
+    if depth > 32 { return expr; }
     match expr {
         Expr::Var(id) => {
             if let Some(replacement) = defs.get(&id) {
@@ -417,33 +422,33 @@ fn substitute_expr(expr: Expr, defs: &HashMap<VarId, Expr>) -> Expr {
         }
         Expr::BinOp { op, lhs, rhs } => Expr::BinOp {
             op,
-            lhs: Box::new(substitute_expr(*lhs, defs)),
-            rhs: Box::new(substitute_expr(*rhs, defs)),
+            lhs: Box::new(substitute_expr_depth(*lhs, defs, depth + 1)),
+            rhs: Box::new(substitute_expr_depth(*rhs, defs, depth + 1)),
         },
         Expr::UnOp { op, operand } => Expr::UnOp {
             op,
-            operand: Box::new(substitute_expr(*operand, defs)),
+            operand: Box::new(substitute_expr_depth(*operand, defs, depth + 1)),
         },
         Expr::Load { addr, width } => Expr::Load {
-            addr: Box::new(substitute_expr(*addr, defs)),
+            addr: Box::new(substitute_expr_depth(*addr, defs, depth + 1)),
             width,
         },
         Expr::Cast { ty, expr: inner } => Expr::Cast {
             ty,
-            expr: Box::new(substitute_expr(*inner, defs)),
+            expr: Box::new(substitute_expr_depth(*inner, defs, depth + 1)),
         },
-        Expr::Deref(e) => Expr::Deref(Box::new(substitute_expr(*e, defs))),
-        Expr::AddrOf(e) => Expr::AddrOf(Box::new(substitute_expr(*e, defs))),
+        Expr::Deref(e) => Expr::Deref(Box::new(substitute_expr_depth(*e, defs, depth + 1))),
+        Expr::AddrOf(e) => Expr::AddrOf(Box::new(substitute_expr_depth(*e, defs, depth + 1))),
         Expr::Index { base, index } => Expr::Index {
-            base: Box::new(substitute_expr(*base, defs)),
-            index: Box::new(substitute_expr(*index, defs)),
+            base: Box::new(substitute_expr_depth(*base, defs, depth + 1)),
+            index: Box::new(substitute_expr_depth(*index, defs, depth + 1)),
         },
         Expr::Call { name, args } => Expr::Call {
             name,
             args: args.into_iter().map(|a| substitute_expr(a, defs)).collect(),
         },
         Expr::Ternary { cond, then_val, else_val } => Expr::Ternary {
-            cond: Box::new(substitute_expr(*cond, defs)),
+            cond: Box::new(substitute_expr_depth(*cond, defs, depth + 1)),
             then_val: Box::new(substitute_expr(*then_val, defs)),
             else_val: Box::new(substitute_expr(*else_val, defs)),
         },

@@ -371,8 +371,17 @@ pub fn known_signatures() -> Vec<KnownSignature> {
 }
 
 /// Look up a known function signature by name.
+/// Handles common glibc prefixes like `__GI_`, and version suffixes like `@@GLIBC_2.17`.
 fn lookup_signature(name: &str) -> Option<KnownSignature> {
-    known_signatures().into_iter().find(|s| s.name == name)
+    // Strip common prefixes for variant matching.
+    let clean = name
+        .strip_prefix("__GI___")
+        .or_else(|| name.strip_prefix("__GI_"))
+        .unwrap_or(name);
+    // Strip version suffixes like @GLIBC_2.17 or @@GLIBC_2.17.
+    let clean = clean.split('@').next().unwrap_or(clean);
+
+    known_signatures().into_iter().find(|s| s.name == clean)
 }
 
 // ---------------------------------------------------------------------------
