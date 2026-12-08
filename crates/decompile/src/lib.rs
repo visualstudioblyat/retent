@@ -14,6 +14,7 @@
 //! The pipeline orchestrator in this module chains them together.
 
 pub mod calls;
+pub mod condense;
 pub mod function;
 pub mod structure;
 pub mod types;
@@ -114,7 +115,12 @@ pub fn decompile(
     }
 
     // Stage 3: Build the function.
-    build_function(&ctx, symbol_lookup)
+    let mut result = build_function(&ctx, symbol_lookup);
+
+    // Stage 4: Condense — fold temporaries, suppress noise.
+    condense::condense(&mut result.inner);
+
+    result
 }
 
 // ---------------------------------------------------------------------------
