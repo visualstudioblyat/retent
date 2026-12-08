@@ -418,8 +418,15 @@ fn build_blocks(ctx: &PipelineCtx) -> Vec<SsaBlock> {
         let mut terminator = build_terminator(ctx, block);
 
         // Fold constant conditions in terminators.
-        // If a CondBranch condition is a known constant, replace with unconditional Branch.
         terminator = fold_terminator(terminator, &stmts);
+
+        // Add return value for Return terminators.
+        let mut stmts = stmts;
+        if matches!(terminator, Terminator::Return) {
+            if let Some(ret_val) = find_return_value(block) {
+                stmts.push(Statement::Return(Some(ret_val)));
+            }
+        }
 
         blocks.push(SsaBlock {
             id: block.id,
@@ -816,6 +823,43 @@ fn build_terminator(ctx: &PipelineCtx, block: &retent_ir::Block) -> Terminator {
     } else {
         Terminator::Return
     }
+}
+
+fn find_return_value(block: &retent_ir::Block) -> Option<Expr> {
+    let ret_idx = block.effects.iter().rposition(|e| e.opcode == Opcode::Return)?;
+    // Scan backward, skipping epilogue (Add with large constants = rsp restoration,
+    // Load from stack = callee-save pops).
+    for i in (0..ret_idx).rev() {
+        let eff = &block.effects[i];
+        match eff.opcode {
+            // Skip epilogue patterns: add rsp, N (large constant adds)
+            Opcode::Add => {
+                if let Some(def) = block.effects.iter().find(|e| e.result == eff.operands[1]) {
+                    if def.opcode == Opcode::Const {
+                        let val = def.operands[0] as u64;
+                        if val > 16 { continue; } // Large add = epilogue
+                    }
+                }
+                return Some(Expr::Var(eff.result));
+            }
+            // Skip epilogue loads (pop reg)
+            Opcode::Load => continue,
+            Opcode::Const => {
+                let val = eff.operands[0] as u64 | ((eff.operands[1] as u64) << 32);
+                if val <= 1 {
+                    return Some(Expr::Const(val, 32));
+                }
+                // Skip large constants — likely epilogue (add rsp, N)
+                continue;
+            }
+            Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Call => {
+                return Some(Expr::Var(eff.result));
+            }
+            _ => continue,
+        }
+    }
+    // Default: return 0 (most common for void/int functions)
+    None
 }
 
 /// Convert a ValueId to an expression.
