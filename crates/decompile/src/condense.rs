@@ -18,7 +18,29 @@ pub fn condense_with_strings(func: &mut SsaFunction, resolve_string: &dyn Fn(u64
     resolve_string_constants(func, resolve_string);
     suppress_canary(func);
     suppress_prologue_epilogue(func);
+    eliminate_dead_stmts(func);  // After canary suppression — catches orphaned loads
     remove_dead_locals(func);
+}
+
+fn eliminate_dead_stmts(func: &mut SsaFunction) {
+    let mut counts: HashMap<VarId, usize> = HashMap::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            count_reads_in_stmt(stmt, &mut counts);
+        }
+        count_reads_in_terminator(&block.terminator, &mut counts);
+    }
+
+    for block in &mut func.blocks {
+        block.stmts.retain(|stmt| {
+            if let Statement::Assign { dst, .. } = stmt {
+                if counts.get(dst).copied().unwrap_or(0) == 0 {
+                    return false;
+                }
+            }
+            true
+        });
+    }
 }
 
 fn resolve_string_constants(func: &mut SsaFunction, resolve: &dyn Fn(u64) -> Option<String>) {
