@@ -165,20 +165,28 @@ impl<'a> EmitCtx<'a> {
             "time", "localtime", "localtime_r", "strftime", "mktime",
         ].into_iter().collect();
 
+        // Known void functions — emit with void return type.
+        let void_funcs: std::collections::HashSet<&str> = [
+            "__assert_fail", "error", "error_at_line", "perror",
+            "_exit", "__stack_chk_fail", "__fortify_fail",
+        ].into_iter().collect();
+
         for (name, counts) in &call_info {
             if stdlib_funcs.contains(name.as_str()) { continue; }
+
+            let ret_type = if void_funcs.contains(name.as_str()) { "void" } else { "uint64_t" };
+
             let min = counts.iter().copied().min().unwrap_or(0);
             let max = counts.iter().copied().max().unwrap_or(0);
             if min == max {
-                // Consistent arg count — emit fixed params.
                 let params: Vec<String> = (0..max).map(|_| "uint64_t".to_string()).collect();
                 let param_str = if params.is_empty() { "void".to_string() } else { params.join(", ") };
-                self.line(&format!("extern uint64_t {}({});", name, param_str));
+                self.line(&format!("extern {} {}({});", ret_type, name, param_str));
             } else {
                 // Varying arg count — emit variadic.
                 let params: Vec<String> = (0..min).map(|_| "uint64_t".to_string()).collect();
                 let param_str = if params.is_empty() { "...".to_string() } else { format!("{}, ...", params.join(", ")) };
-                self.line(&format!("extern uint64_t {}({});", name, param_str));
+                self.line(&format!("extern {} {}({});", ret_type, name, param_str));
             }
             any = true;
         }
