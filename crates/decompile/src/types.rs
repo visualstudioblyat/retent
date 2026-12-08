@@ -306,6 +306,67 @@ pub fn known_signatures() -> Vec<KnownSignature> {
         KnownSignature { name: "fnmatch", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char)), CType::I32], ret: CType::I32 },
         KnownSignature { name: "wcwidth", params: vec![CType::I32], ret: CType::I32 },
         KnownSignature { name: "__ctype_get_mb_cur_max", params: vec![], ret: CType::U64 },
+        // Directory functions
+        KnownSignature { name: "opendir", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::Ptr(Box::new(CType::Void)) },
+        KnownSignature { name: "closedir", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "readdir", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::Ptr(Box::new(CType::Void)) },
+        KnownSignature { name: "dirfd", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        // Stat functions
+        KnownSignature { name: "stat", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "lstat", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "fstat", params: vec![CType::I32, CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "statx", params: vec![CType::I32, CType::Ptr(Box::new(CType::Char)), CType::I32, CType::U32, CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "__xstat", params: vec![CType::I32, CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "__lxstat", params: vec![CType::I32, CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        // Stdio unlocked variants (glibc)
+        KnownSignature { name: "fputs_unlocked", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "fwrite_unlocked", params: vec![CType::Ptr(Box::new(CType::Void)), CType::U64, CType::U64, CType::Ptr(Box::new(CType::Void))], ret: CType::U64 },
+        KnownSignature { name: "__overflow", params: vec![CType::Ptr(Box::new(CType::Void)), CType::I32], ret: CType::I32 },
+        // Errno
+        KnownSignature { name: "__errno_location", params: vec![], ret: CType::Ptr(Box::new(CType::I32)) },
+        // Additional checked variants
+        KnownSignature { name: "__memcpy_chk", params: vec![CType::Ptr(Box::new(CType::Void)), CType::Ptr(Box::new(CType::Void)), CType::U64, CType::U64], ret: CType::Ptr(Box::new(CType::Void)) },
+        KnownSignature { name: "__strcpy_chk", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char)), CType::U64], ret: CType::Ptr(Box::new(CType::Char)) },
+        // Type queries
+        KnownSignature { name: "isatty", params: vec![CType::I32], ret: CType::I32 },
+        KnownSignature { name: "isprint", params: vec![CType::I32], ret: CType::I32 },
+        KnownSignature { name: "isspace", params: vec![CType::I32], ret: CType::I32 },
+        KnownSignature { name: "isdigit", params: vec![CType::I32], ret: CType::I32 },
+        KnownSignature { name: "isalpha", params: vec![CType::I32], ret: CType::I32 },
+        // Signal / time
+        KnownSignature { name: "signal", params: vec![CType::I32, CType::Ptr(Box::new(CType::Void))], ret: CType::Ptr(Box::new(CType::Void)) },
+        KnownSignature { name: "time", params: vec![CType::Ptr(Box::new(CType::I64))], ret: CType::I64 },
+        KnownSignature { name: "localtime", params: vec![CType::Ptr(Box::new(CType::I64))], ret: CType::Ptr(Box::new(CType::Void)) },
+        KnownSignature { name: "strftime", params: vec![CType::Ptr(Box::new(CType::Char)), CType::U64, CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void))], ret: CType::U64 },
+        // Additional string functions
+        KnownSignature { name: "strdup", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "strndup", params: vec![CType::Ptr(Box::new(CType::Char)), CType::U64], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "strtoul", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Ptr(Box::new(CType::Char)))), CType::I32], ret: CType::U64 },
+        KnownSignature { name: "strtod", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Ptr(Box::new(CType::Char))))], ret: CType::F64 },
+        // Additional I/O
+        KnownSignature { name: "fflush", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "fgetc", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "fputc", params: vec![CType::I32, CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "fgets", params: vec![CType::Ptr(Box::new(CType::Char)), CType::I32, CType::Ptr(Box::new(CType::Void))], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "fileno", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "ferror", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "feof", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "fseek", params: vec![CType::Ptr(Box::new(CType::Void)), CType::I64, CType::I32], ret: CType::I32 },
+        KnownSignature { name: "ftell", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I64 },
+        // Program / environment
+        KnownSignature { name: "setenv", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char)), CType::I32], ret: CType::I32 },
+        KnownSignature { name: "unsetenv", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::I32 },
+        KnownSignature { name: "atexit", params: vec![CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        KnownSignature { name: "__cxa_atexit", params: vec![CType::Ptr(Box::new(CType::Void)), CType::Ptr(Box::new(CType::Void)), CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        // Filesystem
+        KnownSignature { name: "access", params: vec![CType::Ptr(Box::new(CType::Char)), CType::I32], ret: CType::I32 },
+        KnownSignature { name: "unlink", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::I32 },
+        KnownSignature { name: "rename", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char))], ret: CType::I32 },
+        KnownSignature { name: "getcwd", params: vec![CType::Ptr(Box::new(CType::Char)), CType::U64], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "chdir", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::I32 },
+        KnownSignature { name: "ioctl", params: vec![CType::I32, CType::U64], ret: CType::I32 },
+        // Builtin
+        KnownSignature { name: "__builtin_unreachable", params: vec![], ret: CType::Void },
     ]
 }
 

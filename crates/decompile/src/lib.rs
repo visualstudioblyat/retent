@@ -16,6 +16,7 @@
 pub mod calls;
 pub mod condense;
 pub mod function;
+pub mod idioms;
 pub mod structure;
 pub mod types;
 
@@ -132,6 +133,10 @@ pub fn decompile_with_strings(
 
     // Stage 4: Detect frame allocation from IR (sub rsp, N).
     let frame_info = detect_frame_allocation(ir);
+
+    // Stage 4b: Idiom recognition — reverse compiler transforms
+    // (division by constant, sign extension, negation, etc.).
+    idioms::simplify(&mut result.inner);
 
     // Stage 5: Condense — fold temporaries, suppress noise, resolve strings.
     condense::condense_with_strings_and_frame(&mut result.inner, string_resolver, frame_info);
