@@ -240,6 +240,40 @@ pub fn known_signatures() -> Vec<KnownSignature> {
             params: vec![CType::Ptr(Box::new(CType::Char))],
             ret: CType::Ptr(Box::new(CType::Char)),
         },
+        // Error / assertion
+        KnownSignature { name: "__assert_fail", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char)), CType::U32, CType::Ptr(Box::new(CType::Char))], ret: CType::Void },
+        KnownSignature { name: "error", params: vec![CType::I32, CType::I32, CType::Ptr(Box::new(CType::Char))], ret: CType::Void },
+        KnownSignature { name: "perror", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::Void },
+        KnownSignature { name: "strerror", params: vec![CType::I32], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "strerror_r", params: vec![CType::I32, CType::Ptr(Box::new(CType::Char)), CType::U64], ret: CType::Ptr(Box::new(CType::Char)) },
+        // I/O
+        KnownSignature { name: "open", params: vec![CType::Ptr(Box::new(CType::Char)), CType::I32], ret: CType::I32 },
+        KnownSignature { name: "close", params: vec![CType::I32], ret: CType::I32 },
+        KnownSignature { name: "read", params: vec![CType::I32, CType::Ptr(Box::new(CType::Void)), CType::U64], ret: CType::I64 },
+        KnownSignature { name: "write", params: vec![CType::I32, CType::Ptr(Box::new(CType::Void)), CType::U64], ret: CType::I64 },
+        // Locale / i18n
+        KnownSignature { name: "setlocale", params: vec![CType::I32, CType::Ptr(Box::new(CType::Char))], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "bindtextdomain", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char))], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "textdomain", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "dcgettext", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char)), CType::I32], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "gettext", params: vec![CType::Ptr(Box::new(CType::Char))], ret: CType::Ptr(Box::new(CType::Char)) },
+        // Network
+        KnownSignature { name: "getnameinfo", params: vec![CType::Ptr(Box::new(CType::Void)), CType::U32, CType::Ptr(Box::new(CType::Char)), CType::U32, CType::Ptr(Box::new(CType::Char)), CType::U32, CType::I32], ret: CType::I32 },
+        KnownSignature { name: "getopt_long", params: vec![CType::I32, CType::Ptr(Box::new(CType::Ptr(Box::new(CType::Char)))), CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void)), CType::Ptr(Box::new(CType::I32))], ret: CType::I32 },
+        // Checked variants
+        KnownSignature { name: "__fprintf_chk", params: vec![CType::Ptr(Box::new(CType::Void)), CType::I32, CType::Ptr(Box::new(CType::Char))], ret: CType::I32 },
+        KnownSignature { name: "__printf_chk", params: vec![CType::I32, CType::Ptr(Box::new(CType::Char))], ret: CType::I32 },
+        KnownSignature { name: "__snprintf_chk", params: vec![CType::Ptr(Box::new(CType::Char)), CType::U64, CType::I32, CType::U64, CType::Ptr(Box::new(CType::Char))], ret: CType::I32 },
+        KnownSignature { name: "__vfprintf_chk", params: vec![CType::Ptr(Box::new(CType::Void)), CType::I32, CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Void))], ret: CType::I32 },
+        // Process
+        KnownSignature { name: "_exit", params: vec![CType::I32], ret: CType::Void },
+        KnownSignature { name: "__stack_chk_fail", params: vec![], ret: CType::Void },
+        // String comparison / search
+        KnownSignature { name: "strrchr", params: vec![CType::Ptr(Box::new(CType::Char)), CType::I32], ret: CType::Ptr(Box::new(CType::Char)) },
+        KnownSignature { name: "strtol", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Ptr(Box::new(CType::Char)))), CType::I32], ret: CType::I64 },
+        KnownSignature { name: "fnmatch", params: vec![CType::Ptr(Box::new(CType::Char)), CType::Ptr(Box::new(CType::Char)), CType::I32], ret: CType::I32 },
+        KnownSignature { name: "wcwidth", params: vec![CType::I32], ret: CType::I32 },
+        KnownSignature { name: "__ctype_get_mb_cur_max", params: vec![], ret: CType::U64 },
     ]
 }
 

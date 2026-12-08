@@ -407,9 +407,21 @@ pub fn call_site_to_expr_resolved(
         }
     };
 
+    // Limit arg count if we know the function signature
+    let known_arg_count = match &site.target {
+        CallTarget::Direct { name: Some(name), .. } => {
+            crate::types::known_signatures().iter()
+                .find(|s| s.name == name)
+                .map(|s| s.params.len())
+        }
+        _ => None,
+    };
+    let max_args = known_arg_count.unwrap_or(site.arguments.len());
+
     let args: Vec<Expr> = site
         .arguments
         .iter()
+        .take(max_args)
         .map(|arg| {
             if let Some(addr) = resolve_to_const(arg.value, value_defs) {
                 if addr > 0x1000 {
