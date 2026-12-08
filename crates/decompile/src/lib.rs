@@ -118,9 +118,12 @@ pub fn decompile_with_strings(
     let mut call_analyzer = CallAnalyzer::new(convention);
     ctx.call_sites = call_analyzer.analyze(ir, symbol_lookup);
 
-    // Stage 2: Type recovery.
+    // Stage 2: Type recovery with constraint-based propagation.
     if config.run_type_recovery {
         let mut recovery = TypeRecovery::new(ir, &config.type_config);
+        // Feed call analysis results into type recovery so that known
+        // signature parameter types propagate to argument values.
+        recovery.apply_call_constraints(&ctx.call_sites);
         ctx.type_result = Some(recovery.solve(ir, &config.type_config, symbol_lookup));
     }
 
