@@ -160,6 +160,8 @@ pub struct Binary {
     pub imports: Vec<Import>,
     pub exports: Vec<Export>,
     pub segments: Vec<Segment>,
+    /// PLT stub address → import name. For resolving call targets.
+    pub plt_map: std::collections::HashMap<u64, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -187,6 +189,7 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Binary> {
     let imports = extract_imports(&obj);
     let exports = extract_exports(&obj);
     let segments = extract_segments(&obj);
+    let plt_map = build_plt_map(&obj, &sections);
 
     Ok(Binary {
         format,
@@ -197,6 +200,7 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Binary> {
         imports,
         exports,
         segments,
+        plt_map,
     })
 }
 
@@ -436,6 +440,58 @@ impl Binary {
             .iter()
             .any(|s| s.executable && addr >= s.address && addr < s.address + s.mem_size)
     }
+}
+
+fn build_plt_map(obj: &object::File<'_>, sections: &[Section]) -> std::collections::HashMap<u64, String> {
+    use object::{ObjectSection, ObjectSymbol, RelocationTarget};
+    let mut map = std::collections::HashMap::new();
+
+    let dyn_syms: Vec<(usize, String)> = obj.dynamic_symbols()
+        .enumerate()
+        .filter_map(|(i, sym)| sym.name().ok().map(|n| (i, n.to_string())))
+        .collect();
+
+    // Strategy 1: .rela.plt (lazy binding)
+    if let Some(rela_sec) = obj.sections().find(|s| s.name().ok() == Some(".rela.plt")) {
+        let plt_sec = sections.iter().find(|s| s.name == ".plt.sec")
+            .or_else(|| sections.iter().find(|s| s.name == ".plt"));
+        if let Some(plt) = plt_sec {
+            let stride: u64 = 16;
+            let mut idx = 0u64;
+            for (_, reloc) in rela_sec.relocations() {
+                if let RelocationTarget::Symbol(sym_idx) = reloc.target() {
+                    if let Some((_, name)) = dyn_syms.iter().find(|(i, _)| *i == sym_idx.0 as usize) {
+                        if !name.is_empty() {
+                            let plt_addr = if sections.iter().any(|s| s.name == ".plt.sec") {
+                                plt.address + idx * stride
+                            } else {
+                                plt.address + (idx + 1) * stride
+                            };
+                            map.insert(plt_addr, name.clone());
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    // Strategy 2: Dynamic relocations (full RELRO / bind-now)
+    // Map GOT slot addresses to symbol names for indirect call resolution.
+    // object::File::dynamic_relocations() gives us (vaddr, reloc) pairs.
+    if let Some(relocs) = obj.dynamic_relocations() {
+        for (vaddr, reloc) in relocs {
+            if let RelocationTarget::Symbol(sym_idx) = reloc.target() {
+                if let Some((_, name)) = dyn_syms.iter().find(|(i, _)| *i == sym_idx.0 as usize) {
+                    if !name.is_empty() {
+                        map.insert(vaddr, name.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    map
 }
 
 #[cfg(test)]

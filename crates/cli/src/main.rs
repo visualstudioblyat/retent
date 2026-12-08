@@ -58,9 +58,14 @@ fn real_main() -> anyhow::Result<()> {
 
     // 7. Decompile (type recovery + structuring)
     let config = retent_decompile::DecompileConfig::default();
-    let symbols: std::collections::HashMap<u64, String> = binary.symbols.iter()
+    let mut symbols: std::collections::HashMap<u64, String> = binary.symbols.iter()
         .map(|s| (s.address, s.name.clone()))
         .collect();
+    // Merge PLT entries so call targets resolve to import names
+    for (addr, name) in &binary.plt_map {
+        symbols.insert(*addr, name.clone());
+    }
+    eprintln!("[plt]       {} import stubs mapped", binary.plt_map.len());
     let result = retent_decompile::decompile(&ir, &ssa, &config, &|addr| symbols.get(&addr).cloned());
     eprintln!("[decompile] {} params, {} locals, {} blocks",
         result.inner.params.len(), result.inner.locals.len(), result.inner.blocks.len());
