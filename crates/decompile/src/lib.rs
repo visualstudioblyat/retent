@@ -17,6 +17,7 @@ pub mod calls;
 pub mod condense;
 pub mod function;
 pub mod idioms;
+pub mod merge;
 pub mod propagate;
 pub mod sccp;
 pub mod structure;
@@ -148,6 +149,11 @@ pub fn decompile_with_strings(
 
     // Stage 4e: Expression propagation — multi-pass forward substitution.
     propagate::propagate(&mut result.inner);
+
+    // Stage 4f: Phi-congruence merging — out-of-SSA translation.
+    // Merge SSA versions that are connected through phi nodes into single
+    // high-level variables, eliminating phi-copy assignments.
+    merge::eliminate_phis(&mut result.inner, &ssa.phis);
 
     // Stage 5: Condense — fold temporaries, suppress noise, resolve strings.
     condense::condense_with_strings_and_frame(&mut result.inner, string_resolver, frame_info);
