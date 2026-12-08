@@ -189,6 +189,33 @@ fn build_function(
         }
     }
 
+    // Declare ALL variables used in the body that aren't params or already locals.
+    {
+        let mut all_vars: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for block in &blocks {
+            for stmt in &block.stmts {
+                collect_all_vars_in_stmt(stmt, &mut all_vars);
+            }
+            collect_all_vars_in_terminator(&block.terminator, &mut all_vars);
+        }
+        for &vid in &all_vars {
+            if vid != 0 && !declared.contains(&vid) && !param_ids.contains(&vid) {
+                declared.insert(vid);
+                locals.push(Local {
+                    id: vid,
+                    name: None,
+                    ty: CType::U64,
+                    source: LocalSource::Synthetic,
+                    initial_value: None,
+                });
+                local_meta.push(crate::function::LocalMeta {
+                    confidence: crate::function::TypeConfidence::Default,
+                    from_phi: false,
+                });
+            }
+        }
+    }
+
     // Build struct definitions.
     let structs = Vec::new(); // Struct recovery is a later pass.
 
@@ -721,6 +748,32 @@ fn collect_var_reads(expr: &Expr, used: &mut std::collections::HashSet<ValueId>)
             collect_var_reads(then_val, used);
             collect_var_reads(else_val, used);
         }
+    }
+}
+
+fn collect_all_vars_in_stmt(stmt: &Statement, vars: &mut std::collections::HashSet<u32>) {
+    match stmt {
+        Statement::Assign { dst, expr } => {
+            vars.insert(*dst);
+            collect_var_reads(expr, vars);
+        }
+        Statement::Store { addr, value, .. } => {
+            collect_var_reads(addr, vars);
+            collect_var_reads(value, vars);
+        }
+        Statement::Call { result, args, target, .. } => {
+            if let Some(r) = result { vars.insert(*r); }
+            for a in args { collect_var_reads(a, vars); }
+            if let CallTarget::Indirect(e) = target { collect_var_reads(e, vars); }
+        }
+        Statement::Return(Some(e)) => collect_var_reads(e, vars),
+        _ => {}
+    }
+}
+
+fn collect_all_vars_in_terminator(term: &Terminator, vars: &mut std::collections::HashSet<u32>) {
+    if let Terminator::CondBranch { condition, .. } = term {
+        collect_var_reads(condition, vars);
     }
 }
 
