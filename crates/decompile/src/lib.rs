@@ -254,16 +254,28 @@ fn build_function(
         .or_else(|| symbol_lookup(ctx.ir.entry))
         .unwrap_or_else(|| format!("sub_{:x}", ctx.ir.entry));
 
-    // Build parameters from the calling convention.
+    // Check if we have a known signature for this function.
+    let known_sig = crate::types::known_signatures().into_iter()
+        .find(|s| s.name == name);
+
+    // Build parameters: use known signature if available, otherwise infer.
     let convention = calls::default_convention(&ctx.config.arch);
-    let param_count = calls::estimate_param_count(ctx.ir, convention);
-    let (params, param_meta) = build_params(param_count, convention, ctx);
+    let (params, param_meta) = if let Some(ref sig) = known_sig {
+        build_params_from_sig(sig, convention, ctx)
+    } else {
+        let param_count = calls::estimate_param_count(ctx.ir, convention);
+        build_params(param_count, convention, ctx)
+    };
 
     // Build local variables from SSA variables (stack slots + registers).
     let (mut locals, mut local_meta) = build_locals(ctx);
 
-    // Build the return type.
-    let return_type = infer_return_type(ctx);
+    // Build the return type: use known signature if available.
+    let return_type = if let Some(ref sig) = known_sig {
+        sig.ret.clone()
+    } else {
+        infer_return_type(ctx)
+    };
 
     // Build basic blocks with high-level statements.
     let blocks = build_blocks(ctx);
@@ -364,6 +376,30 @@ fn build_function(
 }
 
 /// Build parameters from the calling convention and argument count.
+fn build_params_from_sig(
+    sig: &crate::types::KnownSignature,
+    convention: &calls::CallingConvention,
+    ctx: &PipelineCtx,
+) -> (Vec<Param>, Vec<ParamMeta>) {
+    let mut params = Vec::new();
+    let mut meta = Vec::new();
+
+    for (slot, ty) in sig.params.iter().enumerate() {
+        let var_id = find_arg_value(ctx.ir, slot as u32);
+        params.push(Param {
+            name: String::new(),
+            ty: ty.clone(),
+            var_id,
+        });
+        meta.push(ParamMeta {
+            slot: slot as u32,
+            confidence: TypeConfidence::Observed,
+        });
+    }
+
+    (params, meta)
+}
+
 fn build_params(
     param_count: u32,
     convention: &calls::CallingConvention,
