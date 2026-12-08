@@ -651,7 +651,15 @@ fn build_block_statements(
 
                 if let Some(site) = site {
                     let (target, args) = calls::call_site_to_expr_resolved(site, &ctx.value_defs);
-                    let result = site.return_info.as_ref().map(|r| r.value);
+                    // Suppress result assignment for known void functions.
+                    let is_void = match &site.target {
+                        calls::CallTarget::Direct { name: Some(name), .. } => {
+                            crate::types::known_signatures().iter()
+                                .any(|s| s.name == name && s.ret == retent_emit::CType::Void)
+                        }
+                        _ => false,
+                    };
+                    let result = if is_void { None } else { site.return_info.as_ref().map(|r| r.value) };
                     stmts.push(Statement::Call {
                         result,
                         target,
