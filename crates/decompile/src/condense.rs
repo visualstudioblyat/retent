@@ -4,7 +4,7 @@
 //! from raw SSA verbosity to something a human can read.
 
 use std::collections::{HashMap, HashSet};
-use retent_emit::{Expr, Statement, SsaFunction, CallTarget, BinOp};
+use retent_emit::{Expr, Statement, SsaFunction, CallTarget, BinOp, LocalSource};
 use retent_types::VarId;
 
 /// Run all condensation passes on a decompiled function.
@@ -421,6 +421,7 @@ fn suppress_prologue_epilogue(func: &mut SsaFunction) {
 
 /// Remove Local declarations for variables that never appear in any statement.
 fn remove_dead_locals(func: &mut SsaFunction) {
+    // Collect vars that are USED (read) anywhere
     let mut used: HashSet<VarId> = HashSet::new();
     for block in &func.blocks {
         for stmt in &block.stmts {
@@ -428,7 +429,33 @@ fn remove_dead_locals(func: &mut SsaFunction) {
         }
         collect_all_vars_in_terminator(&block.terminator, &mut used);
     }
-    func.locals.retain(|local| used.contains(&local.id));
+
+    // Collect vars that are ASSIGNED (written) in the body
+    let mut assigned: HashSet<VarId> = HashSet::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let Statement::Assign { dst, .. } = stmt {
+                assigned.insert(*dst);
+            }
+            if let Statement::Call { result: Some(r), .. } = stmt {
+                assigned.insert(*r);
+            }
+        }
+    }
+
+    // Keep a local only if it's used AND either assigned or a stack/phi variable.
+    // Variables that are only read (register inputs) don't need declarations.
+    func.locals.retain(|local| {
+        if !used.contains(&local.id) {
+            return false; // Not used at all — dead
+        }
+        // Keep stack slots and named locals always
+        if matches!(local.source, LocalSource::StackSlot { .. }) || local.name.is_some() {
+            return true;
+        }
+        // Keep if it's assigned in the body
+        assigned.contains(&local.id)
+    });
 }
 
 fn collect_all_vars_in_stmt(stmt: &Statement, used: &mut HashSet<VarId>) {
