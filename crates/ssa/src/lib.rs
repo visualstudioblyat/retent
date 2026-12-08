@@ -20,7 +20,7 @@ pub mod liveness;
 pub mod stack_discovery;
 pub mod builder;
 
-use retent_types::{Variable, VarId, BlockId};
+use retent_types::Variable;
 
 /// A discovered stack slot — a constant offset from the frame pointer
 /// that is accessed with a consistent width.
@@ -39,7 +39,7 @@ pub struct StackSlot {
 pub struct StackLayout {
     /// Discovered slots, sorted by offset.
     pub slots: Vec<StackSlot>,
-    /// Offsets that had conflicting widths (kept in Memory).
+    /// Offsets that had conflicting widths or overlaps (kept in Memory).
     pub rejected: Vec<i64>,
 }
 

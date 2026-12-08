@@ -332,8 +332,11 @@ dependencies = [
 name = "retent-decompile"
 version = "0.1.0"
 dependencies = [
+ "retent-emit",
  "retent-ir",
+ "retent-ssa",
  "retent-types",
+ "serde",
 ]
 
 [[package]]

@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 retent-types = { path = "../types" }
 retent-ir = { path = "../ir" }
+retent-ssa = { path = "../ssa" }
+retent-emit = { path = "../emit" }
+serde.workspace = true
