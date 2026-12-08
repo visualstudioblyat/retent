@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 retent-types = { path = "../types" }
 retent-ir = { path = "../ir" }
+iced-x86 = "1.21"
+
+[dev-dependencies]
+retent-loader = { path = "../loader" }
