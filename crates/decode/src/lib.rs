@@ -60,6 +60,30 @@ pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
     let leader_addrs: Vec<u64> = leaders.into_iter().collect();
     let mut blocks = Vec::with_capacity(leader_addrs.len());
 
+    // Global value counter shared across all blocks — prevents ValueId collisions.
+    let mut global_next_val: ValueId = 1;
+
+    // Entry block gets Arg effects for the 6 SysV AMD64 parameter registers + rsp.
+    // This seeds the register file so downstream SSA can track data flow.
+    let mut entry_regs: BTreeMap<Register, ValueId> = BTreeMap::new();
+    let mut entry_effects: Vec<Effect> = Vec::new();
+    for (i, &reg) in [
+        Register::RDI, Register::RSI, Register::RDX,
+        Register::RCX, Register::R8, Register::R9,
+        Register::RSP,
+    ].iter().enumerate() {
+        let v = global_next_val;
+        global_next_val += 1;
+        entry_regs.insert(reg, v);
+        entry_effects.push(Effect {
+            opcode: Opcode::Arg,
+            width: 64,
+            result: v,
+            operands: [i as u32, 0],
+            origin: 0,
+        });
+    }
+
     for (bi, &leader) in leader_addrs.iter().enumerate() {
         let Some(&start) = addr_to_idx.get(&leader) else {
             continue;
@@ -75,18 +99,26 @@ pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
             continue;
         }
 
-        let mut ctx = LiftCtx::new();
+        let mut ctx = LiftCtx::new_with(&mut global_next_val, &entry_regs);
         for ins in slice {
             lift_instruction(&mut ctx, ins, base_address);
         }
+        // Write back the counter so the next block continues from where this one left off.
+        global_next_val = ctx.next_val;
 
         let last = &slice[slice.len() - 1];
         let successors = block_successors(last, &leader_to_block);
 
+        let mut effects = Vec::new();
+        if bi == 0 {
+            effects.extend(entry_effects.drain(..));
+        }
+        effects.extend(ctx.effects);
+
         blocks.push(Block {
             id: bi as BlockId,
             address: leader,
-            effects: ctx.effects,
+            effects,
             successors,
         });
     }
@@ -278,8 +310,17 @@ struct LiftCtx {
 impl LiftCtx {
     fn new() -> Self {
         Self {
-            next_val: 1, // 0 = "no operand"
+            next_val: 1,
             regs: BTreeMap::new(),
+            flags: FlagOrigin::Unknown,
+            effects: Vec::new(),
+        }
+    }
+
+    fn new_with(global_counter: &mut ValueId, initial_regs: &BTreeMap<Register, ValueId>) -> Self {
+        Self {
+            next_val: *global_counter,
+            regs: initial_regs.clone(),
             flags: FlagOrigin::Unknown,
             effects: Vec::new(),
         }
