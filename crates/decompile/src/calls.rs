@@ -385,6 +385,58 @@ pub fn call_site_to_expr(site: &CallSite) -> (crate::function::CallTarget, Vec<E
     (target, args)
 }
 
+/// Like call_site_to_expr but resolves constant arguments to their values.
+/// This allows string resolution to work on call arguments.
+pub fn call_site_to_expr_resolved(
+    site: &CallSite,
+    value_defs: &HashMap<ValueId, Effect>,
+) -> (crate::function::CallTarget, Vec<Expr>) {
+    let target = match &site.target {
+        CallTarget::Direct { address, name } => {
+            if let Some(name) = name {
+                crate::function::CallTarget::Direct(name.clone())
+            } else {
+                crate::function::CallTarget::Address(*address)
+            }
+        }
+        CallTarget::Indirect { pointer } => {
+            crate::function::CallTarget::Indirect(Expr::Var(*pointer))
+        }
+        CallTarget::Unknown => {
+            crate::function::CallTarget::Address(0)
+        }
+    };
+
+    let args: Vec<Expr> = site
+        .arguments
+        .iter()
+        .map(|arg| {
+            if let Some(addr) = resolve_to_const(arg.value, value_defs) {
+                if addr > 0x1000 {
+                    Expr::Const(addr, 64)
+                } else {
+                    Expr::Var(arg.value)
+                }
+            } else {
+                Expr::Var(arg.value)
+            }
+        })
+        .collect();
+
+    (target, args)
+}
+
+/// Resolve a ValueId to a constant if its definition is a Const effect.
+/// Used for string literal resolution.
+pub fn resolve_to_const(value: ValueId, value_defs: &HashMap<ValueId, Effect>) -> Option<u64> {
+    let def = value_defs.get(&value)?;
+    if def.opcode == Opcode::Const {
+        Some(extract_const_u64(def))
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Argument count heuristic
 // ---------------------------------------------------------------------------

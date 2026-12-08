@@ -94,6 +94,16 @@ pub fn decompile(
     config: &DecompileConfig,
     symbol_lookup: &dyn Fn(Address) -> Option<String>,
 ) -> DecompiledFunction {
+    decompile_with_strings(ir, ssa, config, symbol_lookup, &|_| None)
+}
+
+pub fn decompile_with_strings(
+    ir: &FunctionIr,
+    ssa: &SsaOutput,
+    config: &DecompileConfig,
+    symbol_lookup: &dyn Fn(Address) -> Option<String>,
+    string_resolver: &dyn Fn(u64) -> Option<String>,
+) -> DecompiledFunction {
     let mut ctx = PipelineCtx {
         ir,
         ssa,
@@ -117,8 +127,8 @@ pub fn decompile(
     // Stage 3: Build the function.
     let mut result = build_function(&ctx, symbol_lookup);
 
-    // Stage 4: Condense — fold temporaries, suppress noise.
-    condense::condense(&mut result.inner);
+    // Stage 4: Condense — fold temporaries, suppress noise, resolve strings.
+    condense::condense_with_strings(&mut result.inner, string_resolver);
 
     result
 }
@@ -479,7 +489,7 @@ fn build_block_statements(
                     .find(|s| s.call_id == eff.result);
 
                 if let Some(site) = site {
-                    let (target, args) = calls::call_site_to_expr(site);
+                    let (target, args) = calls::call_site_to_expr_resolved(site, &ctx.value_defs);
                     let result = site.return_info.as_ref().map(|r| r.value);
                     stmts.push(Statement::Call {
                         result,

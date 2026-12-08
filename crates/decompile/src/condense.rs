@@ -9,10 +9,57 @@ use retent_types::VarId;
 
 /// Run all condensation passes on a decompiled function.
 pub fn condense(func: &mut SsaFunction) {
+    condense_with_strings(func, &|_| None);
+}
+
+/// Run condensation with optional string resolution.
+pub fn condense_with_strings(func: &mut SsaFunction, resolve_string: &dyn Fn(u64) -> Option<String>) {
     fold_single_use(func);
+    resolve_string_constants(func, resolve_string);
     suppress_canary(func);
     suppress_prologue_epilogue(func);
     remove_dead_locals(func);
+}
+
+fn resolve_string_constants(func: &mut SsaFunction, resolve: &dyn Fn(u64) -> Option<String>) {
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            resolve_consts_in_stmt(stmt, resolve);
+        }
+    }
+}
+
+fn resolve_consts_in_stmt(stmt: &mut Statement, resolve: &dyn Fn(u64) -> Option<String>) {
+    match stmt {
+        Statement::Call { args, .. } => {
+            for arg in args.iter_mut() {
+                resolve_consts_in_expr(arg, resolve);
+            }
+        }
+        Statement::Assign { expr, .. } => resolve_consts_in_expr(expr, resolve),
+        Statement::Store { value, .. } => resolve_consts_in_expr(value, resolve),
+        _ => {}
+    }
+}
+
+fn resolve_consts_in_expr(expr: &mut Expr, resolve: &dyn Fn(u64) -> Option<String>) {
+    match expr {
+        Expr::Const(val, _) => {
+            let addr = *val as u64;
+            if addr > 0x1000 {
+                if let Some(s) = resolve(addr) {
+                    *expr = Expr::Raw(format!("\"{}\"", s));
+                }
+            }
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            resolve_consts_in_expr(lhs, resolve);
+            resolve_consts_in_expr(rhs, resolve);
+        }
+        Expr::UnOp { operand, .. } => resolve_consts_in_expr(operand, resolve),
+        Expr::Load { addr, .. } => resolve_consts_in_expr(addr, resolve),
+        _ => {}
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -66,16 +66,16 @@ fn real_main() -> anyhow::Result<()> {
         symbols.insert(*addr, name.clone());
     }
     eprintln!("[plt]       {} import stubs mapped", binary.plt_map.len());
-    let result = retent_decompile::decompile(&ir, &ssa, &config, &|addr| symbols.get(&addr).cloned());
+    let result = retent_decompile::decompile_with_strings(
+        &ir, &ssa, &config,
+        &|addr| symbols.get(&addr).cloned(),
+        &|addr| binary.read_cstring(addr, &file_bytes),
+    );
     eprintln!("[decompile] {} params, {} locals, {} blocks",
         result.inner.params.len(), result.inner.locals.len(), result.inner.blocks.len());
 
-    // 8. Resolve string literals — replace Const(addr) with "string" in call args
-    let mut func = result.inner;
-    resolve_strings(&mut func, &binary, &file_bytes);
-
-    // 9. Emit C
-    let c_output = retent_emit::emit_c(&func);
+    // 8. Emit C
+    let c_output = retent_emit::emit_c(&result.inner);
     println!("{}", c_output);
 
     Ok(())
