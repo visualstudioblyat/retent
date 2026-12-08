@@ -478,14 +478,21 @@ fn build_plt_map(obj: &object::File<'_>, sections: &[Section]) -> std::collectio
 
     // Strategy 2: Dynamic relocations (full RELRO / bind-now)
     // Map GOT slot addresses to symbol names for indirect call resolution.
-    // object::File::dynamic_relocations() gives us (vaddr, reloc) pairs.
     if let Some(relocs) = obj.dynamic_relocations() {
+        // Build a direct index from SymbolIndex → name using dynamic_symbols().
+        let dyn_sym_map: std::collections::HashMap<object::SymbolIndex, String> = obj
+            .dynamic_symbols()
+            .filter_map(|sym| {
+                sym.name().ok().and_then(|n| {
+                    if n.is_empty() { None } else { Some((sym.index(), n.to_string())) }
+                })
+            })
+            .collect();
+
         for (vaddr, reloc) in relocs {
             if let RelocationTarget::Symbol(sym_idx) = reloc.target() {
-                if let Some((_, name)) = dyn_syms.iter().find(|(i, _)| *i == sym_idx.0 as usize) {
-                    if !name.is_empty() {
-                        map.insert(vaddr, name.clone());
-                    }
+                if let Some(name) = dyn_sym_map.get(&sym_idx) {
+                    map.insert(vaddr, name.clone());
                 }
             }
         }
