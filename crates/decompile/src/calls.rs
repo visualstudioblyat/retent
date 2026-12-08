@@ -268,37 +268,29 @@ impl CallAnalyzer {
     ) -> Vec<ArgumentInfo> {
         let mut args = Vec::new();
 
-        // Look at effects preceding the call for argument setup.
-        // In the lifted IR, argument registers are written by effects
-        // that we can trace. For V1, we scan backward for the last
-        // writes to each argument register position.
-        //
-        // Heuristic: count the number of "setup" effects before the call
-        // that look like argument preparation (Const, Arg, Load, etc.)
-        // and map them to slots.
+        // Use Effect.reg to map each pre-call write to its argument register.
+        // SysV AMD64: RDI=arg0, RSI=arg1, RDX=arg2, RCX=arg3, R8=arg4, R9=arg5
+        let reg_to_slot: std::collections::HashMap<u8, u32> = [
+            (retent_ir::reg::RDI, 0), (retent_ir::reg::RSI, 1),
+            (retent_ir::reg::RDX, 2), (retent_ir::reg::RCX, 3),
+            (retent_ir::reg::R8, 4), (retent_ir::reg::R9, 5),
+        ].into_iter().collect();
+
         let mut arg_candidates: Vec<(ValueId, u32)> = Vec::new();
-        let max_args = self.convention.int_arg_regs.len() as u32;
+        let mut seen_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
         for eff in block.effects[..call_eff_idx].iter().rev() {
-            match eff.opcode {
-                // Skip the call target setup and control flow.
-                Opcode::Branch | Opcode::CondBranch | Opcode::Return => break,
-                // Another call: stop scanning -- args before this belong to it.
-                Opcode::Call => break,
-                // These are potential argument values.
-                Opcode::Const | Opcode::Arg | Opcode::Load | Opcode::Add
-                | Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor
-                | Opcode::Extend | Opcode::ZeroExtend | Opcode::SignExtend => {
-                    if (arg_candidates.len() as u32) < max_args {
-                        arg_candidates.push((eff.result, arg_candidates.len() as u32));
-                    }
+            if eff.opcode == Opcode::Call || eff.opcode == Opcode::Branch { break; }
+            if let Some(&slot) = reg_to_slot.get(&eff.reg) {
+                if !seen_slots.contains(&slot) {
+                    seen_slots.insert(slot);
+                    arg_candidates.push((eff.result, slot));
                 }
-                _ => {}
             }
         }
 
-        // Reverse to get correct order (we scanned backward).
-        arg_candidates.reverse();
+        // Sort by slot to get correct argument order.
+        arg_candidates.sort_by_key(|(_, slot)| *slot);
 
         for (value, slot) in arg_candidates {
             let reg = self
