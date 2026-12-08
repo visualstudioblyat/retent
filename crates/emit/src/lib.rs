@@ -304,7 +304,17 @@ impl<'a> EmitCtx<'a> {
     // -- 3. Local variable declarations -------------------------------------
 
     fn emit_local_declarations(&mut self) {
+        // Only declare locals that are actually used in the body.
+        let mut used_ids: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for block in &self.func.blocks {
+            for stmt in &block.stmts {
+                self.collect_var_ids_in_stmt(stmt, &mut used_ids);
+            }
+            self.collect_var_ids_in_terminator(&block.terminator, &mut used_ids);
+        }
+
         for local in &self.func.locals {
+            if !used_ids.contains(&local.id) { continue; }
             let name = local_name(local);
             let ty = format_ctype(&local.ty);
             if let Some(ref init) = local.initial_value {
@@ -312,6 +322,37 @@ impl<'a> EmitCtx<'a> {
             } else {
                 self.line(&format!("{} {};", ty, name));
             }
+        }
+    }
+
+    fn collect_var_ids_in_stmt(&self, stmt: &Statement, ids: &mut std::collections::HashSet<u32>) {
+        match stmt {
+            Statement::Assign { dst, expr } => { ids.insert(*dst); self.collect_var_ids_in_expr(expr, ids); }
+            Statement::Store { addr, value, .. } => { self.collect_var_ids_in_expr(addr, ids); self.collect_var_ids_in_expr(value, ids); }
+            Statement::Call { result, args, target, .. } => {
+                if let Some(r) = result { ids.insert(*r); }
+                for a in args { self.collect_var_ids_in_expr(a, ids); }
+                if let CallTarget::Indirect(e) = target { self.collect_var_ids_in_expr(e, ids); }
+            }
+            Statement::Return(Some(e)) => self.collect_var_ids_in_expr(e, ids),
+            _ => {}
+        }
+    }
+
+    fn collect_var_ids_in_expr(&self, expr: &Expr, ids: &mut std::collections::HashSet<u32>) {
+        match expr {
+            Expr::Var(id) => { ids.insert(*id); }
+            Expr::BinOp { lhs, rhs, .. } => { self.collect_var_ids_in_expr(lhs, ids); self.collect_var_ids_in_expr(rhs, ids); }
+            Expr::UnOp { operand, .. } => self.collect_var_ids_in_expr(operand, ids),
+            Expr::Load { addr, .. } => self.collect_var_ids_in_expr(addr, ids),
+            Expr::Cast { expr: e, .. } => self.collect_var_ids_in_expr(e, ids),
+            _ => {}
+        }
+    }
+
+    fn collect_var_ids_in_terminator(&self, term: &Terminator, ids: &mut std::collections::HashSet<u32>) {
+        if let Terminator::CondBranch { condition, .. } = term {
+            self.collect_var_ids_in_expr(condition, ids);
         }
     }
 

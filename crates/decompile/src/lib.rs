@@ -149,6 +149,19 @@ pub fn decompile_with_strings(
     // This final pass catches any orphaned references.
     ensure_all_vars_declared(&mut result.inner);
 
+    // Final dead local removal — catches locals added by ensure_all_vars
+    // that aren't actually referenced in the body after condense.
+    {
+        let mut used: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        for block in &result.inner.blocks {
+            for stmt in &block.stmts {
+                collect_all_vars_in_stmt(stmt, &mut used);
+            }
+            collect_all_vars_in_terminator(&block.terminator, &mut used);
+        }
+        result.inner.locals.retain(|l| used.contains(&l.id));
+    }
+
     result
 }
 
