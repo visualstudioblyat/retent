@@ -810,3 +810,76 @@ fn collect_all_vars_in_terminator(term: &retent_emit::Terminator, used: &mut Has
         collect_all_vars_in_expr(condition, used);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Pass: Resolve global symbol names (GOT/COPY data entries)
+// ---------------------------------------------------------------------------
+
+/// Replace loads from known global addresses with their symbol names.
+///
+/// When the binary has GOT entries or COPY relocations for data symbols
+/// like `stdout`, `stderr`, `optarg`, etc., a load from their address
+/// (e.g. `*(uint64_t *)0x30268`) should be shown as just `stdout`.
+pub fn resolve_global_names(func: &mut SsaFunction, resolve_name: &dyn Fn(u64) -> Option<String>) {
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            resolve_globals_in_stmt(stmt, resolve_name);
+        }
+    }
+}
+
+fn resolve_globals_in_stmt(stmt: &mut Statement, resolve_name: &dyn Fn(u64) -> Option<String>) {
+    match stmt {
+        Statement::Assign { expr, .. } => resolve_globals_in_expr(expr, resolve_name),
+        Statement::Store { addr, value, .. } => {
+            resolve_globals_in_expr(addr, resolve_name);
+            resolve_globals_in_expr(value, resolve_name);
+        }
+        Statement::Call { args, target, .. } => {
+            for arg in args.iter_mut() {
+                resolve_globals_in_expr(arg, resolve_name);
+            }
+            if let CallTarget::Indirect(e) = target {
+                resolve_globals_in_expr(e, resolve_name);
+            }
+        }
+        Statement::Return(Some(e)) => resolve_globals_in_expr(e, resolve_name),
+        _ => {}
+    }
+}
+
+fn resolve_globals_in_expr(expr: &mut Expr, resolve_name: &dyn Fn(u64) -> Option<String>) {
+    // Check if this is a Load from a constant address that maps to a known global.
+    let replacement = match expr {
+        Expr::Load { addr, .. } => {
+            if let Expr::Const(got_addr, _) = addr.as_ref() {
+                resolve_name(*got_addr)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some(name) = replacement {
+        *expr = Expr::Raw(name);
+        return;
+    }
+
+    // Recurse into sub-expressions.
+    match expr {
+        Expr::BinOp { lhs, rhs, .. } => {
+            resolve_globals_in_expr(lhs, resolve_name);
+            resolve_globals_in_expr(rhs, resolve_name);
+        }
+        Expr::UnOp { operand, .. } => resolve_globals_in_expr(operand, resolve_name),
+        Expr::Load { addr, .. } => resolve_globals_in_expr(addr, resolve_name),
+        Expr::Cast { expr: e, .. } => resolve_globals_in_expr(e, resolve_name),
+        Expr::Deref(e) | Expr::AddrOf(e) => resolve_globals_in_expr(e, resolve_name),
+        Expr::Index { base, index } => {
+            resolve_globals_in_expr(base, resolve_name);
+            resolve_globals_in_expr(index, resolve_name);
+        }
+        _ => {}
+    }
+}
