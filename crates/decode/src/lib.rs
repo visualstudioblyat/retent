@@ -195,7 +195,18 @@ fn decode_all(bytes: &[u8], ip: u64, got_names: &std::collections::HashMap<u64, 
                     queue.push_back(ins.next_ip()); // Follow the fall-through
                     break; // Both paths are queued, stop linear decode here
                 }
-                FlowControl::IndirectBranch => break, // Can't follow — stop
+                FlowControl::IndirectBranch => {
+                    // Try jump table recovery before giving up.
+                    let targets = recover_jump_table(&ins, &decoded, bytes, ip);
+                    if !targets.is_empty() {
+                        for t in &targets {
+                            queue.push_back(*t);
+                        }
+                        // Also queue fallthrough in case there's code after the table
+                        queue.push_back(ins.next_ip());
+                    }
+                    break;
+                }
                 FlowControl::Call | FlowControl::IndirectCall => {
                     // DON'T follow call targets — they're different functions.
                     // But if it's a noreturn call, stop decoding (no fall-through).
@@ -269,6 +280,93 @@ const NORETURN_FUNCTIONS: &[&str] = &[
     "err", "errx", "__assert_perror_fail", "__assert",
     "longjmp", "siglongjmp", "__longjmp_chk",
 ];
+
+/// Try to recover jump table targets from an indirect branch.
+/// Pattern: lea base, [rip+disp]; movsxd off, [base+idx*4]; add off, base; jmp off
+fn recover_jump_table(
+    jmp_insn: &Instruction,
+    decoded: &BTreeMap<u64, Instruction>,
+    bytes: &[u8],
+    code_base: u64,
+) -> Vec<u64> {
+    let mut targets = Vec::new();
+    let jmp_addr = jmp_insn.ip();
+
+    // Search backward through decoded instructions for the LEA that sets up the table base.
+    let mut table_base: Option<u64> = None;
+    let mut bound: Option<u64> = None;
+
+    // Collect the last ~20 instructions before the jmp.
+    let preceding: Vec<&Instruction> = decoded.range(..jmp_addr)
+        .rev()
+        .take(20)
+        .map(|(_, insn)| insn)
+        .collect();
+
+    for insn in &preceding {
+        // Look for LEA with RIP-relative addressing (loads table base).
+        if insn.mnemonic() == Mnemonic::Lea
+            && insn.op_count() >= 2
+            && insn.op_kind(1) == OpKind::Memory
+            && insn.memory_base() == Register::RIP
+        {
+            table_base = Some(insn.memory_displacement64());
+        }
+
+        // Look for CMP or JA that bounds the index (gives us table size).
+        if insn.mnemonic() == Mnemonic::Cmp && insn.op_count() >= 2 {
+            if insn.op_kind(1) == OpKind::Immediate8 || insn.op_kind(1) == OpKind::Immediate32 {
+                bound = Some(insn.immediate(1) as u64 + 1); // CMP val, N → N+1 entries
+            }
+        }
+        if insn.mnemonic() == Mnemonic::Ja || insn.mnemonic() == Mnemonic::Jae {
+            // The CMP before JA gives the bound.
+        }
+    }
+
+    let table_addr = match table_base {
+        Some(a) => a,
+        None => return targets,
+    };
+
+    // Default bound if we couldn't find the CMP: read up to 256 entries.
+    let max_entries = bound.unwrap_or(256) as usize;
+
+    // Read the table: array of int32 relative offsets from table_base.
+    let table_file_offset = table_addr.checked_sub(code_base)
+        .map(|o| o as usize);
+
+    let table_file_offset = match table_file_offset {
+        Some(o) if o + 4 <= bytes.len() => o,
+        _ => return targets,
+    };
+
+    for i in 0..max_entries {
+        let entry_offset = table_file_offset + i * 4;
+        if entry_offset + 4 > bytes.len() { break; }
+
+        let relative = i32::from_le_bytes([
+            bytes[entry_offset],
+            bytes[entry_offset + 1],
+            bytes[entry_offset + 2],
+            bytes[entry_offset + 3],
+        ]);
+
+        let target = (table_addr as i64 + relative as i64) as u64;
+
+        // Validate: target should be within the code section.
+        if target < code_base || target >= code_base + bytes.len() as u64 {
+            break; // Out of bounds — we've read past the table.
+        }
+
+        // Avoid duplicate targets.
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+
+    targets
+}
 
 fn iced_reg_to_idx(reg: Register) -> u8 {
     match reg.full_register() {

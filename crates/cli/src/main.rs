@@ -40,14 +40,10 @@ fn real_main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("'{}' not found", target))?
     };
 
-    // 3. Get code bytes from the section
-    let section = binary.sections.iter()
-        .find(|s| entry >= s.address && entry < s.address + s.mem_size)
-        .ok_or_else(|| anyhow::anyhow!("no section at 0x{:x}", entry))?;
-    let section_start = section.file_offset as usize;
-    let section_end = (section.file_offset + section.file_size) as usize;
-    let entry_offset = (entry - section.address) as usize;
-    let code = &file_bytes[section_start + entry_offset..section_end];
+    // 3. Get code bytes — pass from entry point to end of file.
+    // This ensures jump tables in .rodata are accessible to the decoder.
+    // For ELF with identity-mapped segments (vaddr == file_offset), this works directly.
+    let code = &file_bytes[entry as usize..file_bytes.len().min(entry as usize + 0x100000)];
 
     // 4. Decode to IR
     let ir = retent_decode::decode_function_with_imports(code, entry, &binary.plt_map);
