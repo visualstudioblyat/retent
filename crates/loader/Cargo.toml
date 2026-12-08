@@ -1,0 +1,8 @@
+[package]
+name = "retent-loader"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+retent-types = { path = "../types" }
+retent-ir = { path = "../ir" }
