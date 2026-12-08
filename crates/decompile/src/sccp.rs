@@ -800,8 +800,7 @@ fn rewrite(func: &mut SsaFunction, solver: &SccpSolver) {
     }
 
     for (bi, block) in func.blocks.iter_mut().enumerate() {
-        if !solver.reachable.contains(&bi) && !referenced.contains(&bi) {
-            block.stmts.clear();
+        if !solver.reachable.contains(&bi) && !referenced.contains(&bi) && block.stmts.is_empty() {
             block.terminator = Terminator::Unreachable;
         }
     }

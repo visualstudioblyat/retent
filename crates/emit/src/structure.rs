@@ -1,17 +1,19 @@
-//! Simple control flow structuring for v1.
+//! Control flow structuring with goto reduction.
 //!
 //! Walks the CFG and recovers if/else and while constructs. Anything
-//! that doesn't fit these patterns falls back to goto. The T1-T2
-//! structurer in `retent-decompile` will produce better results later;
-//! this gives us readable output now.
+//! that doesn't fit these patterns falls back to goto. After initial
+//! structuring, a goto reduction pass eliminates trivial gotos:
+//!   - `goto L; L:` → removed
+//!   - `if (c) { goto L; } else { goto M; } M:` → `if (c) { goto L; }`
+//!   - `if (c) { goto L; } <code>; L:` → `if (!c) { <code> }`
 //!
 //! Strategy:
 //! 1. Walk blocks in RPO (reverse postorder).
 //! 2. Detect back-edges (target dominates source) → while loops.
-//! 3. Detect diamond patterns (cond branch where both arms converge) → if/else.
-//! 4. Everything else → sequential blocks with goto for non-fallthrough edges.
+//! 3. Detect diamond and multi-block if/else patterns.
+//! 4. Goto reduction pass on the resulting region tree.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use retent_types::BlockId;
 
@@ -57,6 +59,12 @@ pub enum Region {
 
     /// A label for a goto target.
     Label(BlockId),
+
+    /// `break;` from an enclosing loop.
+    Break,
+
+    /// `continue;` to the top of an enclosing loop.
+    Continue,
 }
 
 // ---------------------------------------------------------------------------
@@ -77,6 +85,29 @@ pub fn structure_cfg(func: &SsaFunction) -> Vec<Region> {
     ctx.build()
 }
 
+/// Goto reduction post-pass. Eliminates trivial gotos from the region tree.
+///
+/// Transformations applied (iterated to fixpoint):
+/// 1. `goto L; L:` → remove the goto (target is next statement)
+/// 2. `if (c) { goto A; } else { goto B; } B:` → `if (c) { goto A; }`
+/// 3. `if (c) { goto L; } <code>; L:` → `if (!c) { <code> }`
+pub fn reduce_gotos(regions: Vec<Region>) -> Vec<Region> {
+    let mut result = regions;
+    // Iterate until no more changes (usually 2-3 passes).
+    for _ in 0..10 {
+        let before_len = count_gotos(&result);
+        result = pass_remove_goto_to_next(result);
+        result = pass_simplify_if_goto_fallthrough(result);
+        result = pass_condition_inversion(result);
+        result = pass_recurse_reduce(result);
+        let after_len = count_gotos(&result);
+        if after_len >= before_len {
+            break;
+        }
+    }
+    result
+}
+
 struct StructureCtx<'a> {
     func: &'a SsaFunction,
     /// Predecessors for each block.
@@ -85,6 +116,8 @@ struct StructureCtx<'a> {
     rpo: Vec<BlockId>,
     /// RPO index of each block (block_id → position in rpo).
     rpo_pos: Vec<u32>,
+    /// Immediate dominator of each block.
+    idom: Vec<u32>,
     /// Blocks that are back-edge targets (loop headers).
     loop_headers: HashSet<BlockId>,
     /// For each loop header, the set of blocks in the loop body.
@@ -93,6 +126,8 @@ struct StructureCtx<'a> {
     needs_label: HashSet<BlockId>,
     /// Blocks already structured.
     visited: HashSet<BlockId>,
+    /// Current loop header stack (for break/continue detection).
+    loop_stack: Vec<BlockId>,
 }
 
 const NO_POS: u32 = u32::MAX;
@@ -100,16 +135,17 @@ const NO_POS: u32 = u32::MAX;
 impl<'a> StructureCtx<'a> {
     fn new(func: &'a SsaFunction) -> Self {
         let n = func.blocks.len();
-        // Predecessors are computed in analyze() after construction.
         Self {
             func,
             preds: vec![Vec::new(); n],
             rpo: Vec::new(),
             rpo_pos: vec![NO_POS; n],
+            idom: vec![NO_POS; n],
             loop_headers: HashSet::new(),
             loop_bodies: HashMap::new(),
             needs_label: HashSet::new(),
             visited: HashSet::new(),
+            loop_stack: Vec::new(),
         }
     }
 
@@ -126,7 +162,6 @@ impl<'a> StructureCtx<'a> {
     }
 
     fn analyze(&mut self) {
-        // Rebuild predecessors properly.
         let n = self.func.blocks.len();
         self.preds = vec![Vec::new(); n];
         for block in &self.func.blocks {
@@ -137,10 +172,8 @@ impl<'a> StructureCtx<'a> {
             }
         }
 
-        // Compute RPO.
         self.compute_rpo();
-
-        // Detect back-edges and loop bodies.
+        self.compute_dominators();
         self.detect_loops();
     }
 
@@ -187,20 +220,78 @@ impl<'a> StructureCtx<'a> {
         }
     }
 
+    // -- Dominator computation (Cooper-Harvey-Kennedy) -------------------------
+
+    fn compute_dominators(&mut self) {
+        if self.rpo.is_empty() {
+            return;
+        }
+        let entry = self.rpo[0];
+        self.idom[entry as usize] = entry;
+
+        let mut changed = true;
+        let mut passes = 0u32;
+        while changed && passes < 50 {
+            changed = false;
+            passes += 1;
+            for &node in &self.rpo[1..] {
+                let mut best = NO_POS;
+                for &pred in &self.preds[node as usize] {
+                    if self.idom[pred as usize] == NO_POS {
+                        continue;
+                    }
+                    best = if best == NO_POS {
+                        pred
+                    } else {
+                        self.intersect(pred, best)
+                    };
+                }
+                if best != NO_POS && self.idom[node as usize] != best {
+                    self.idom[node as usize] = best;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn intersect(&self, mut a: BlockId, mut b: BlockId) -> BlockId {
+        while a != b {
+            while self.rpo_pos[a as usize] > self.rpo_pos[b as usize] {
+                a = self.idom[a as usize];
+            }
+            while self.rpo_pos[b as usize] > self.rpo_pos[a as usize] {
+                b = self.idom[b as usize];
+            }
+        }
+        a
+    }
+
+    /// Whether `a` dominates `b`.
+    fn dominates(&self, a: BlockId, mut b: BlockId) -> bool {
+        let n = self.func.blocks.len();
+        if a as usize >= n || b as usize >= n {
+            return false;
+        }
+        if self.idom[a as usize] == NO_POS || self.idom[b as usize] == NO_POS {
+            return false;
+        }
+        while self.rpo_pos[b as usize] > self.rpo_pos[a as usize] {
+            b = self.idom[b as usize];
+        }
+        a == b
+    }
+
     fn detect_loops(&mut self) {
-        // A back-edge is an edge from a block to a block that appears
-        // earlier in RPO (the target dominates the source in a reducible CFG).
         for &block_id in &self.rpo {
             let block = &self.func.blocks[block_id as usize];
             for succ in Self::succ_ids(block) {
                 let succ_pos = self.rpo_pos.get(succ as usize).copied().unwrap_or(NO_POS);
                 let block_pos = self.rpo_pos[block_id as usize];
                 if succ_pos <= block_pos {
-                    // Back-edge: succ is a loop header.
                     self.loop_headers.insert(succ);
-                    // Collect the natural loop body.
                     let body = self.natural_loop(succ, block_id);
-                    self.loop_bodies.insert(succ, body);
+                    // Merge with existing body for headers with multiple latches.
+                    self.loop_bodies.entry(succ).or_default().extend(body);
                 }
             }
         }
@@ -214,7 +305,6 @@ impl<'a> StructureCtx<'a> {
         if header == latch {
             return body;
         }
-        // Work backwards from the latch.
         let mut worklist = vec![latch];
         body.insert(latch);
         while let Some(block) = worklist.pop() {
@@ -228,7 +318,138 @@ impl<'a> StructureCtx<'a> {
         body
     }
 
-    // -- Build the region tree ----------------------------------------------
+    // -- Merge point finding ---------------------------------------------------
+
+    /// Find the merge point (convergence point) of two branch targets.
+    ///
+    /// Strategy: find the first block in RPO order that is reachable from
+    /// both `a` and `b`. This is the actual control-flow merge point.
+    /// Falls back to the nearest common dominator if BFS is inconclusive.
+    fn find_merge_point(&self, a: BlockId, b: BlockId) -> Option<BlockId> {
+        let n = self.func.blocks.len();
+        if a as usize >= n || b as usize >= n {
+            return None;
+        }
+
+        // Collect blocks reachable from a (bounded BFS, capped at 100 blocks).
+        let reachable_a = self.bounded_reachable(a, 100);
+        let reachable_b = self.bounded_reachable(b, 100);
+
+        // Find common blocks, pick the one with the smallest RPO position.
+        let mut best: Option<BlockId> = None;
+        let mut best_pos = NO_POS;
+        for &block in &reachable_a {
+            if block != a && block != b && reachable_b.contains(&block) {
+                let pos = self.rpo_pos.get(block as usize).copied().unwrap_or(NO_POS);
+                if pos < best_pos {
+                    best = Some(block);
+                    best_pos = pos;
+                }
+            }
+        }
+
+        // The merge must come after both arms in RPO.
+        if let Some(merge) = best {
+            let a_pos = self.rpo_pos.get(a as usize).copied().unwrap_or(NO_POS);
+            let b_pos = self.rpo_pos.get(b as usize).copied().unwrap_or(NO_POS);
+            let merge_pos = self.rpo_pos.get(merge as usize).copied().unwrap_or(NO_POS);
+            if merge_pos > a_pos && merge_pos > b_pos {
+                return Some(merge);
+            }
+        }
+
+        None
+    }
+
+    /// BFS from `start`, collecting up to `limit` reachable blocks.
+    fn bounded_reachable(&self, start: BlockId, limit: usize) -> HashSet<BlockId> {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(start);
+        visited.insert(start);
+        while let Some(block) = queue.pop_front() {
+            if visited.len() >= limit {
+                break;
+            }
+            let idx = block as usize;
+            if idx >= self.func.blocks.len() {
+                continue;
+            }
+            for succ in Self::succ_ids(&self.func.blocks[idx]) {
+                if visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        visited
+    }
+
+    /// Check if `start` can reach `target` without going through `avoid`.
+    fn reaches_without(&self, start: BlockId, target: BlockId, avoid: BlockId) -> bool {
+        if start == target {
+            return true;
+        }
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(start);
+        visited.insert(start);
+        while let Some(block) = queue.pop_front() {
+            let idx = block as usize;
+            if idx >= self.func.blocks.len() {
+                continue;
+            }
+            for succ in Self::succ_ids(&self.func.blocks[idx]) {
+                if succ == target {
+                    return true;
+                }
+                if succ != avoid && visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        false
+    }
+
+    /// Collect all blocks reachable from `start` up to (but not including)
+    /// `merge_point`, sorted by RPO.
+    ///
+    /// Only collects blocks that appear between `start` and `merge_point`
+    /// in RPO order to prevent collecting blocks beyond the merge.
+    fn collect_arm_blocks(&self, start: BlockId, merge_point: BlockId) -> Vec<BlockId> {
+        let start_pos = self.rpo_pos.get(start as usize).copied().unwrap_or(NO_POS);
+        let merge_pos = self.rpo_pos.get(merge_point as usize).copied().unwrap_or(NO_POS);
+
+        let mut blocks = Vec::new();
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(start);
+        visited.insert(start);
+        while let Some(block) = queue.pop_front() {
+            if block == merge_point {
+                continue;
+            }
+            let block_pos = self.rpo_pos.get(block as usize).copied().unwrap_or(NO_POS);
+            // Only include blocks between start and merge in RPO.
+            if block_pos < start_pos || block_pos >= merge_pos {
+                continue;
+            }
+            blocks.push(block);
+            let idx = block as usize;
+            if idx >= self.func.blocks.len() {
+                continue;
+            }
+            for succ in Self::succ_ids(&self.func.blocks[idx]) {
+                let succ_pos = self.rpo_pos.get(succ as usize).copied().unwrap_or(NO_POS);
+                if succ != merge_point && succ_pos < merge_pos && visited.insert(succ) {
+                    queue.push_back(succ);
+                }
+            }
+        }
+        blocks.sort_by_key(|&b| self.rpo_pos.get(b as usize).copied().unwrap_or(NO_POS));
+        blocks
+    }
+
+    // -- Build the region tree ------------------------------------------------
 
     fn build(&mut self) -> Vec<Region> {
         self.structure_range(&self.rpo.clone(), &HashSet::new())
@@ -266,7 +487,7 @@ impl<'a> StructureCtx<'a> {
                 }
             }
 
-            // Check if this block has a conditional branch → if/else.
+            // Check if this block has a conditional branch -> if/else.
             let block = &self.func.blocks[block_id as usize];
             if let Terminator::CondBranch {
                 condition,
@@ -285,16 +506,34 @@ impl<'a> StructureCtx<'a> {
                 }
             }
 
-            // Simple block — emit it directly.
+            // Simple block -- emit it directly.
             self.visited.insert(block_id);
             regions.push(Region::Block(block_id));
 
             // Handle the terminator.
             match &self.func.blocks[block_id as usize].terminator {
                 Terminator::Branch(target) => {
-                    // If the target is the next block in RPO, it's fallthrough.
                     let next_in_rpo = blocks.get(i + 1).copied();
-                    if next_in_rpo != Some(*target) {
+                    if next_in_rpo == Some(*target) {
+                        // Fallthrough: no goto needed.
+                    } else if !self.loop_stack.is_empty() {
+                        let current_header = *self.loop_stack.last().unwrap();
+                        if *target == current_header {
+                            // Jump to enclosing loop header -> continue.
+                            regions.push(Region::Continue);
+                        } else if let Some(body) = self.loop_bodies.get(&current_header) {
+                            if !body.contains(target) {
+                                // Jump out of current loop -> break.
+                                regions.push(Region::Break);
+                            } else {
+                                self.needs_label.insert(*target);
+                                regions.push(Region::Goto(*target));
+                            }
+                        } else {
+                            self.needs_label.insert(*target);
+                            regions.push(Region::Goto(*target));
+                        }
+                    } else {
                         self.needs_label.insert(*target);
                         regions.push(Region::Goto(*target));
                     }
@@ -308,13 +547,40 @@ impl<'a> StructureCtx<'a> {
                         false_block,
                     } = &block.terminator
                     {
-                        self.needs_label.insert(*true_block);
-                        self.needs_label.insert(*false_block);
-                        // Emit as: if (cond) goto Ltrue; goto Lfalse;
+                        // Check for break/continue in loops.
+                        let (then_region, else_region) = if !self.loop_stack.is_empty() {
+                            let current_header = *self.loop_stack.last().unwrap();
+                            let loop_body = self.loop_bodies.get(&current_header).cloned();
+
+                            let then_r = if *true_block == current_header {
+                                Region::Continue
+                            } else if loop_body.as_ref().map_or(false, |b| !b.contains(true_block)) {
+                                Region::Break
+                            } else {
+                                self.needs_label.insert(*true_block);
+                                Region::Goto(*true_block)
+                            };
+
+                            let else_r = if *false_block == current_header {
+                                Region::Continue
+                            } else if loop_body.as_ref().map_or(false, |b| !b.contains(false_block)) {
+                                Region::Break
+                            } else {
+                                self.needs_label.insert(*false_block);
+                                Region::Goto(*false_block)
+                            };
+
+                            (then_r, else_r)
+                        } else {
+                            self.needs_label.insert(*true_block);
+                            self.needs_label.insert(*false_block);
+                            (Region::Goto(*true_block), Region::Goto(*false_block))
+                        };
+
                         regions.push(Region::IfThenElse {
                             condition: condition.clone(),
-                            then_body: vec![Region::Goto(*true_block)],
-                            else_body: vec![Region::Goto(*false_block)],
+                            then_body: vec![then_region],
+                            else_body: vec![else_region],
                         });
                     }
                 }
@@ -336,8 +602,6 @@ impl<'a> StructureCtx<'a> {
         let header_block = &self.func.blocks[header as usize];
 
         match &header_block.terminator {
-            // while (cond) { ... } — header has a conditional branch,
-            // one target is inside the loop and one exits.
             Terminator::CondBranch {
                 condition,
                 true_block,
@@ -347,32 +611,31 @@ impl<'a> StructureCtx<'a> {
                 let false_in_loop = body.contains(false_block);
 
                 if true_in_loop && !false_in_loop {
-                    // while (condition) { body }
                     let inner_blocks: Vec<BlockId> =
                         body.iter().copied().filter(|&b| b != header).collect();
+                    self.loop_stack.push(header);
                     let inner_regions = self.structure_range(&inner_blocks, &HashSet::new());
+                    self.loop_stack.pop();
                     Some(Region::WhileLoop {
                         condition: condition.clone(),
                         body: inner_regions,
                     })
                 } else if !true_in_loop && false_in_loop {
-                    // while (!condition) { body } — the false branch stays in the loop.
                     let inner_blocks: Vec<BlockId> =
                         body.iter().copied().filter(|&b| b != header).collect();
+                    self.loop_stack.push(header);
                     let inner_regions = self.structure_range(&inner_blocks, &HashSet::new());
+                    self.loop_stack.pop();
                     Some(Region::WhileLoop {
                         condition: negate_expr(condition),
                         body: inner_regions,
                     })
                 } else {
-                    // Both in or both out — can't structure as simple while.
                     None
                 }
             }
-            // Unconditional header → do-while. The exit condition is at
-            // the latch (the last block in the loop body).
             Terminator::Branch(_) => {
-                // Find the latch — the block with the back-edge to header.
+                // Find the latch -- the block with the back-edge to header.
                 let latch = body.iter().copied().find(|&b| {
                     let succs = Self::succ_ids(&self.func.blocks[b as usize]);
                     succs.contains(&header)
@@ -392,7 +655,9 @@ impl<'a> StructureCtx<'a> {
                         };
                         let inner_blocks: Vec<BlockId> =
                             body.iter().copied().filter(|&b| b != latch_id).collect();
+                        self.loop_stack.push(header);
                         let inner_regions = self.structure_range(&inner_blocks, &HashSet::new());
+                        self.loop_stack.pop();
                         self.visited.insert(latch_id);
                         return Some(Region::DoWhile {
                             body: inner_regions,
@@ -400,7 +665,16 @@ impl<'a> StructureCtx<'a> {
                         });
                     }
                 }
-                None
+                // Infinite loop fallback.
+                let inner_blocks: Vec<BlockId> =
+                    body.iter().copied().filter(|&b| b != header).collect();
+                self.loop_stack.push(header);
+                let inner_regions = self.structure_range(&inner_blocks, &HashSet::new());
+                self.loop_stack.pop();
+                Some(Region::WhileLoop {
+                    condition: Expr::Const(1, 32),
+                    body: inner_regions,
+                })
             }
             _ => None,
         }
@@ -408,22 +682,22 @@ impl<'a> StructureCtx<'a> {
 
     fn try_structure_if_else(
         &mut self,
-        _block_id: BlockId,
+        block_id: BlockId,
         condition: &Expr,
         true_block: BlockId,
         false_block: BlockId,
     ) -> Option<Region> {
-        // Simple diamond: both arms are single blocks that branch to the
-        // same merge point.
+        // Don't structure if either target is a back-edge (handled by loop logic).
+        if self.dominates(true_block, block_id) || self.dominates(false_block, block_id) {
+            return None;
+        }
+
         let true_succs = Self::succ_ids(&self.func.blocks[true_block as usize]);
         let false_succs = Self::succ_ids(&self.func.blocks[false_block as usize]);
-
-        // Both are single blocks (possibly with a return or a branch to
-        // the same merge point).
         let true_term = &self.func.blocks[true_block as usize].terminator;
         let false_term = &self.func.blocks[false_block as usize].terminator;
 
-        // Case 1: both return — simple if/else with returns.
+        // Case 1: both return -- simple if/else with returns.
         if matches!(true_term, Terminator::Return) && matches!(false_term, Terminator::Return) {
             self.visited.insert(true_block);
             self.visited.insert(false_block);
@@ -434,7 +708,7 @@ impl<'a> StructureCtx<'a> {
             });
         }
 
-        // Case 2: diamond — both branch to the same merge block.
+        // Case 2: diamond -- both branch to the same merge block.
         if true_succs.len() == 1 && false_succs.len() == 1 && true_succs[0] == false_succs[0] {
             self.visited.insert(true_block);
             self.visited.insert(false_block);
@@ -445,9 +719,8 @@ impl<'a> StructureCtx<'a> {
             });
         }
 
-        // Case 3: if-then (no else) — one arm falls through to the other's target.
+        // Case 3: if-then (no else) -- one arm falls through to the other's target.
         if true_succs.len() == 1 && true_succs[0] == false_block {
-            // The true branch merges back to false_block: if (cond) { true_block }
             self.visited.insert(true_block);
             return Some(Region::IfThenElse {
                 condition: condition.clone(),
@@ -456,7 +729,6 @@ impl<'a> StructureCtx<'a> {
             });
         }
         if false_succs.len() == 1 && false_succs[0] == true_block {
-            // The false branch merges back to true_block: if (!cond) { false_block }
             self.visited.insert(false_block);
             return Some(Region::IfThenElse {
                 condition: negate_expr(condition),
@@ -483,6 +755,10 @@ impl<'a> StructureCtx<'a> {
             });
         }
 
+        // Cases 5-6 (multi-block arms) are handled by the goto reduction
+        // post-pass, which safely folds `if (c) { goto L; } <code>; L:` into
+        // `if (!c) { <code> }` without risk of dropping blocks.
+
         None
     }
 
@@ -502,12 +778,286 @@ impl<'a> StructureCtx<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// Goto reduction passes
+// ---------------------------------------------------------------------------
+
+/// Count total gotos in a region tree.
+fn count_gotos(regions: &[Region]) -> usize {
+    let mut count = 0;
+    for region in regions {
+        match region {
+            Region::Goto(_) => count += 1,
+            Region::Seq(inner) => count += count_gotos(inner),
+            Region::IfThenElse { then_body, else_body, .. } => {
+                count += count_gotos(then_body);
+                count += count_gotos(else_body);
+            }
+            Region::WhileLoop { body, .. } => count += count_gotos(body),
+            Region::DoWhile { body, .. } => count += count_gotos(body),
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Count how many times a label is referenced by gotos in the tree.
+fn count_goto_refs(regions: &[Region], target: BlockId) -> usize {
+    let mut count = 0;
+    for region in regions {
+        match region {
+            Region::Goto(id) if *id == target => count += 1,
+            Region::Seq(inner) => count += count_goto_refs(inner, target),
+            Region::IfThenElse { then_body, else_body, .. } => {
+                count += count_goto_refs(then_body, target);
+                count += count_goto_refs(else_body, target);
+            }
+            Region::WhileLoop { body, .. } => count += count_goto_refs(body, target),
+            Region::DoWhile { body, .. } => count += count_goto_refs(body, target),
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Pass 1: Remove `goto L; L:` -- goto immediately followed by its own label.
+fn pass_remove_goto_to_next(regions: Vec<Region>) -> Vec<Region> {
+    let mut result = Vec::with_capacity(regions.len());
+    let mut i = 0;
+    while i < regions.len() {
+        if i + 1 < regions.len() {
+            if let Region::Goto(target) = &regions[i] {
+                if let Region::Label(label) = &regions[i + 1] {
+                    if target == label {
+                        // Skip the goto; keep the label (may be needed by others).
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        result.push(regions[i].clone());
+        i += 1;
+    }
+    result
+}
+
+/// Pass 2: Simplify `if (c) { goto A; } else { goto B; }` when one target
+/// is the immediately following label.
+fn pass_simplify_if_goto_fallthrough(regions: Vec<Region>) -> Vec<Region> {
+    let mut result = Vec::with_capacity(regions.len());
+    let mut i = 0;
+    while i < regions.len() {
+        if i + 1 < regions.len() {
+            if let Region::IfThenElse { condition, then_body, else_body } = &regions[i] {
+                // Check: if (c) { goto A; } else { goto B; } Label(B):
+                if then_body.len() == 1 && else_body.len() == 1 {
+                    if let (Region::Goto(a), Region::Goto(b)) = (&then_body[0], &else_body[0]) {
+                        if let Region::Label(next_label) = &regions[i + 1] {
+                            if b == next_label {
+                                // else branch falls through -> if (c) { goto A; }
+                                result.push(Region::IfThenElse {
+                                    condition: condition.clone(),
+                                    then_body: vec![Region::Goto(*a)],
+                                    else_body: vec![],
+                                });
+                                i += 1;
+                                continue;
+                            }
+                            if a == next_label {
+                                // then branch falls through -> if (!c) { goto B; }
+                                result.push(Region::IfThenElse {
+                                    condition: negate_expr(condition),
+                                    then_body: vec![Region::Goto(*b)],
+                                    else_body: vec![],
+                                });
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        // Also check: Label(B) is after a Block that immediately
+                        // follows (the label might be attached to a Block).
+                        if let Region::Block(next_block) = &regions[i + 1] {
+                            if *b == *next_block {
+                                // else block is next in sequence
+                                result.push(Region::IfThenElse {
+                                    condition: condition.clone(),
+                                    then_body: vec![Region::Goto(*a)],
+                                    else_body: vec![],
+                                });
+                                i += 1;
+                                continue;
+                            }
+                            if *a == *next_block {
+                                result.push(Region::IfThenElse {
+                                    condition: negate_expr(condition),
+                                    then_body: vec![Region::Goto(*b)],
+                                    else_body: vec![],
+                                });
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        result.push(regions[i].clone());
+        i += 1;
+    }
+    result
+}
+
+/// Pass 3: Condition inversion.
+/// `if (c) { goto L; } <code>; L:` -> `if (!c) { <code> }`
+///
+/// This is the most impactful pass: it converts chains of if-goto into
+/// nested if/else blocks.
+fn pass_condition_inversion(regions: Vec<Region>) -> Vec<Region> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < regions.len() {
+        if let Region::IfThenElse { condition, then_body, else_body } = &regions[i] {
+            // Pattern: if (c) { goto L; } with empty else
+            if else_body.is_empty() && then_body.len() == 1 {
+                if let Region::Goto(target) = &then_body[0] {
+                    // Scan forward to find Label(target).
+                    if let Some(label_pos) = find_label_pos(&regions, i + 1, *target) {
+                        // Collect the code between the if and the label.
+                        let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
+
+                        // Only do inversion if the in-between code doesn't
+                        // contain gotos to the same target (would be confusing).
+                        if !contains_goto_to(&between, *target) {
+                            let refs = count_goto_refs(&regions, *target);
+                            // If this is the only goto to target, we can remove
+                            // the label too.
+                            let keep_label = refs > 1;
+
+                            result.push(Region::IfThenElse {
+                                condition: negate_expr(condition),
+                                then_body: between,
+                                else_body: vec![],
+                            });
+
+                            if keep_label {
+                                // Skip to just before the label (keep it).
+                                i = label_pos;
+                            } else {
+                                // Skip past the label too.
+                                i = label_pos + 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // Pattern: if (c) { <code> } else { goto L; } with code and empty-else
+            // -> try inverting: if (!c) { goto L; } ... -> if (c) { between }
+            if then_body.is_empty() && else_body.len() == 1 {
+                if let Region::Goto(target) = &else_body[0] {
+                    if let Some(label_pos) = find_label_pos(&regions, i + 1, *target) {
+                        let between: Vec<Region> = regions[i + 1..label_pos].to_vec();
+                        if !contains_goto_to(&between, *target) {
+                            let refs = count_goto_refs(&regions, *target);
+                            let keep_label = refs > 1;
+
+                            result.push(Region::IfThenElse {
+                                condition: condition.clone(),
+                                then_body: between,
+                                else_body: vec![],
+                            });
+
+                            if keep_label {
+                                i = label_pos;
+                            } else {
+                                i = label_pos + 1;
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        result.push(regions[i].clone());
+        i += 1;
+    }
+    result
+}
+
+/// Recursively apply goto reduction to nested regions.
+fn pass_recurse_reduce(regions: Vec<Region>) -> Vec<Region> {
+    regions.into_iter().map(|region| match region {
+        Region::IfThenElse { condition, then_body, else_body } => {
+            Region::IfThenElse {
+                condition,
+                then_body: reduce_gotos(then_body),
+                else_body: reduce_gotos(else_body),
+            }
+        }
+        Region::WhileLoop { condition, body } => {
+            Region::WhileLoop {
+                condition,
+                body: reduce_gotos(body),
+            }
+        }
+        Region::DoWhile { body, condition } => {
+            Region::DoWhile {
+                body: reduce_gotos(body),
+                condition,
+            }
+        }
+        Region::Seq(inner) => Region::Seq(reduce_gotos(inner)),
+        other => other,
+    }).collect()
+}
+
+/// Find the position of `Label(target)` starting from `start_pos`.
+fn find_label_pos(regions: &[Region], start_pos: usize, target: BlockId) -> Option<usize> {
+    for j in start_pos..regions.len() {
+        if let Region::Label(id) = &regions[j] {
+            if *id == target {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+/// Check if any region in the list contains a goto to the given target.
+fn contains_goto_to(regions: &[Region], target: BlockId) -> bool {
+    for region in regions {
+        match region {
+            Region::Goto(id) if *id == target => return true,
+            Region::Seq(inner) => {
+                if contains_goto_to(inner, target) {
+                    return true;
+                }
+            }
+            Region::IfThenElse { then_body, else_body, .. } => {
+                if contains_goto_to(then_body, target) || contains_goto_to(else_body, target) {
+                    return true;
+                }
+            }
+            Region::WhileLoop { body, .. } | Region::DoWhile { body, .. } => {
+                if contains_goto_to(body, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
 // Expression negation
 // ---------------------------------------------------------------------------
 
 /// Negate a boolean expression, simplifying where possible.
-/// `a == b` → `a != b`, `a < b` → `a >= b`, etc.
-fn negate_expr(expr: &Expr) -> Expr {
+/// `a == b` -> `a != b`, `a < b` -> `a >= b`, etc.
+pub(crate) fn negate_expr(expr: &Expr) -> Expr {
     match expr {
         Expr::BinOp { op, lhs, rhs } => {
             if let Some(negated) = negate_comparison(*op) {
@@ -517,7 +1067,6 @@ fn negate_expr(expr: &Expr) -> Expr {
                     rhs: rhs.clone(),
                 };
             }
-            // Can't simplify — wrap in !().
             Expr::UnOp {
                 op: crate::expr::UnOp::LogicNot,
                 operand: Box::new(expr.clone()),
@@ -527,7 +1076,7 @@ fn negate_expr(expr: &Expr) -> Expr {
             op: crate::expr::UnOp::LogicNot,
             operand,
         } => {
-            // Double negation: !!x → x.
+            // Double negation: !!x -> x.
             *operand.clone()
         }
         _ => Expr::UnOp {
@@ -589,6 +1138,67 @@ mod tests {
         match neg {
             Expr::Var(0) => {}
             other => panic!("expected Var(0), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn goto_to_next_removed() {
+        let regions = vec![
+            Region::Goto(5),
+            Region::Label(5),
+            Region::Block(5),
+        ];
+        let reduced = pass_remove_goto_to_next(regions);
+        // The goto should be removed, label and block remain.
+        assert_eq!(reduced.len(), 2);
+        assert!(matches!(&reduced[0], Region::Label(5)));
+    }
+
+    #[test]
+    fn if_goto_fallthrough_simplified() {
+        let cond = Expr::Var(0);
+        let regions = vec![
+            Region::IfThenElse {
+                condition: cond.clone(),
+                then_body: vec![Region::Goto(10)],
+                else_body: vec![Region::Goto(5)],
+            },
+            Region::Label(5),
+            Region::Block(5),
+        ];
+        let reduced = pass_simplify_if_goto_fallthrough(regions);
+        // Should simplify to: if (cond) { goto 10; } Label(5) Block(5)
+        assert_eq!(reduced.len(), 3);
+        if let Region::IfThenElse { else_body, .. } = &reduced[0] {
+            assert!(else_body.is_empty(), "else body should be empty after fallthrough simplification");
+        } else {
+            panic!("expected IfThenElse");
+        }
+    }
+
+    #[test]
+    fn condition_inversion() {
+        let cond = Expr::Var(0);
+        let regions = vec![
+            Region::IfThenElse {
+                condition: cond.clone(),
+                then_body: vec![Region::Goto(10)],
+                else_body: vec![],
+            },
+            Region::Block(5),
+            Region::Block(6),
+            Region::Label(10),
+            Region::Block(10),
+        ];
+        let reduced = pass_condition_inversion(regions);
+        // Should become: if (!cond) { Block(5); Block(6); } Label(10) Block(10)
+        // or if the label is removable, just: if (!cond) { Block(5); Block(6); } Block(10)
+        assert!(reduced.len() < 5, "should have fewer regions after inversion, got {}", reduced.len());
+        if let Region::IfThenElse { then_body, else_body, .. } = &reduced[0] {
+            assert_eq!(then_body.len(), 2, "then body should contain the two blocks");
+            assert!(else_body.is_empty());
+        } else {
+            panic!("expected IfThenElse, got {:?}", reduced[0]);
         }
     }
 }

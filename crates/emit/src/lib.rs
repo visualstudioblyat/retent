@@ -188,10 +188,11 @@ impl<'a> EmitCtx<'a> {
         // The iterative DFS in structure_cfg handles large functions fine.
         // Only fall back to flat blocks for extremely large functions (>5000 blocks)
         // where structuring time would dominate.
-        if self.func.blocks.len() > 50 {
+        if self.func.blocks.len() > 5000 {
             self.emit_flat_blocks();
         } else {
             let regions = structure_cfg(self.func);
+            let regions = reduce_gotos(regions);
             self.emit_regions(&regions);
         }
     }
@@ -263,6 +264,12 @@ impl<'a> EmitCtx<'a> {
                 }
                 self.line(&format!("L{}:", block_id));
                 self.indent += 1;
+            }
+            Region::Break => {
+                self.line("break;");
+            }
+            Region::Continue => {
+                self.line("continue;");
             }
         }
     }
