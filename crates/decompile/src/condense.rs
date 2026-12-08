@@ -399,7 +399,7 @@ fn resolve_consts_in_expr(expr: &mut Expr, resolve: &dyn Fn(u64) -> Option<Strin
 
 /// If `vN = expr` and vN is used exactly once (as an address in a Store/Load,
 /// or in another Assign), inline `expr` at the use site and delete the def.
-const MAX_FOLD_DEPTH: u32 = 15;
+const MAX_FOLD_DEPTH: u32 = 8;
 
 fn expr_depth(expr: &Expr) -> u32 {
     match expr {

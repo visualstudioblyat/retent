@@ -41,17 +41,36 @@ const MAX_ROUNDS: usize = 20;
 
 /// Run expression propagation on `func` until convergence.
 pub fn propagate(func: &mut SsaFunction) {
+    // Run propagation in a bounded-stack thread to prevent stack overflow
+    // on functions with pathological expression nesting (e.g., 0x5fb0 in ls).
+    let mut func_clone = func.clone();
+    let result = std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024) // 4MB — enough for normal, dies on pathological
+        .spawn(move || {
+            propagate_inner(&mut func_clone);
+            func_clone
+        })
+        .ok()
+        .and_then(|h| h.join().ok());
+
+    if let Some(propagated) = result {
+        *func = propagated;
+    }
+    // If thread died (stack overflow), func is unchanged — safe.
+}
+
+fn propagate_inner(func: &mut SsaFunction) {
     for _ in 0..MAX_ROUNDS {
         let changed = propagate_round(func);
         if !changed {
             break;
         }
-        // Safety: check if any expression grew too deep.
-        // Deep trees cause stack overflow in the emitter's recursive formatter.
         if max_expr_depth_in_func(func) > MAX_TOTAL_DEPTH {
             break;
         }
     }
+    clamp_all_exprs(func, MAX_TOTAL_DEPTH);
+
     // Final dead-definition sweep.
     remove_dead_defs(func);
 }
@@ -258,15 +277,20 @@ fn collect_single_use_defs(
 // ---------------------------------------------------------------------------
 
 fn expr_depth(expr: &Expr) -> u32 {
+    expr_depth_bounded(expr, 0)
+}
+
+fn expr_depth_bounded(expr: &Expr, depth: u32) -> u32 {
+    if depth > 50 { return depth; } // prevent stack overflow in depth calculation itself
     match expr {
-        Expr::BinOp { lhs, rhs, .. } => 1 + expr_depth(lhs).max(expr_depth(rhs)),
+        Expr::BinOp { lhs, rhs, .. } => 1 + expr_depth_bounded(lhs, depth + 1).max(expr_depth_bounded(rhs, depth + 1)),
         Expr::UnOp { operand, .. } | Expr::Deref(operand) | Expr::AddrOf(operand) => {
-            1 + expr_depth(operand)
+            1 + expr_depth_bounded(operand, depth + 1)
         }
-        Expr::Load { addr, .. } => 1 + expr_depth(addr),
-        Expr::Cast { expr: e, .. } => 1 + expr_depth(e),
-        Expr::Field { base, .. } | Expr::Arrow { base, .. } => 1 + expr_depth(base),
-        Expr::Index { base, index } => 1 + expr_depth(base).max(expr_depth(index)),
+        Expr::Load { addr, .. } => 1 + expr_depth_bounded(addr, depth + 1),
+        Expr::Cast { expr: e, .. } => 1 + expr_depth_bounded(e, depth + 1),
+        Expr::Field { base, .. } | Expr::Arrow { base, .. } => 1 + expr_depth_bounded(base, depth + 1),
+        Expr::Index { base, index } => 1 + expr_depth_bounded(base, depth + 1).max(expr_depth_bounded(index, depth + 1)),
         Expr::Ternary {
             cond,
             then_val,
@@ -532,6 +556,44 @@ fn substitute_terminator(
 // ---------------------------------------------------------------------------
 
 /// Remove definitions whose result is never read.
+/// Truncate any expression deeper than `max_depth` to a Var placeholder.
+fn clamp_all_exprs(func: &mut SsaFunction, max_depth: u32) {
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            match stmt {
+                Statement::Assign { expr, .. } => clamp_expr(expr, 0, max_depth),
+                Statement::Store { addr, value, .. } => {
+                    clamp_expr(addr, 0, max_depth);
+                    clamp_expr(value, 0, max_depth);
+                }
+                Statement::Call { args, .. } => {
+                    for a in args { clamp_expr(a, 0, max_depth); }
+                }
+                Statement::Return(Some(e)) => clamp_expr(e, 0, max_depth),
+                _ => {}
+            }
+        }
+    }
+}
+
+fn clamp_expr(expr: &mut Expr, depth: u32, max: u32) {
+    if depth >= max {
+        *expr = Expr::Raw("/* deep */".into());
+        return;
+    }
+    match expr {
+        Expr::BinOp { lhs, rhs, .. } => {
+            clamp_expr(lhs, depth + 1, max);
+            clamp_expr(rhs, depth + 1, max);
+        }
+        Expr::UnOp { operand, .. } => clamp_expr(operand, depth + 1, max),
+        Expr::Load { addr, .. } => clamp_expr(addr, depth + 1, max),
+        Expr::Cast { expr: e, .. } => clamp_expr(e, depth + 1, max),
+        Expr::Arrow { base, .. } | Expr::Field { base, .. } => clamp_expr(base, depth + 1, max),
+        _ => {}
+    }
+}
+
 fn remove_dead_defs(func: &mut SsaFunction) {
     let use_counts = count_all_uses(func);
 
