@@ -63,7 +63,7 @@ fn intersect(idom: &[u32], rpo_index: &[u32], mut a: u32, mut b: u32) -> u32 {
     a
 }
 
-fn reverse_postorder(successors: &[u32::Vec<u32>], entry: u32) -> Vec<u32> {
+fn reverse_postorder(successors: &[Vec<u32>], entry: u32) -> Vec<u32> {
     // TODO: implement DFS-based RPO
     Vec::new()
 }

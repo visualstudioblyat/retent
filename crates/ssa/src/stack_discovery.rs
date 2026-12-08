@@ -1,11 +1,4 @@
 //! Pre-scan pass: discover constant stack-relative accesses.
-//!
-//! Walks the IR looking for loads/stores whose address is
-//! frame_pointer + constant_offset. Each distinct (offset, width)
-//! pair becomes a StackSlot variable.
-//!
-//! Overlapping accesses (e.g., 8 bytes at -16 and 4 bytes at -14)
-//! are rejected and kept in Variable::Memory.
 
 use std::collections::BTreeMap;
 use retent_ir::FunctionIr;
@@ -19,12 +12,12 @@ pub fn discover(ir: &FunctionIr) -> StackLayout {
 
     // TODO: Walk all Load/Store effects in the IR.
     // For each, check if the address is frame_pointer + constant.
-    // If so, record (offset, width). If the same offset is accessed
-    // with different widths, mark it as conflicting.
+    // Record (offset, width). Conflicting widths → rejected.
 
     let mut layout = StackLayout::default();
+    let rejected: Vec<i64> = conflicts.clone();
     for (offset, width) in &slots_by_offset {
-        if conflicts.contains(offset) {
+        if rejected.contains(offset) {
             layout.rejected.push(*offset);
             continue;
         }
@@ -37,6 +30,10 @@ pub fn discover(ir: &FunctionIr) -> StackLayout {
             },
         });
     }
-    layout.rejected.extend(conflicts.iter().filter(|o| !layout.rejected.contains(o)));
+    for o in conflicts {
+        if !layout.rejected.contains(&o) {
+            layout.rejected.push(o);
+        }
+    }
     layout
 }
