@@ -858,6 +858,7 @@ mod tests {
             result: id,
             operands: [value as u32, (value >> 32) as u32],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -868,6 +869,7 @@ mod tests {
             result: id,
             operands: [left, right],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -878,6 +880,7 @@ mod tests {
             result: id,
             operands: [addr, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -888,6 +891,7 @@ mod tests {
             result: id,
             operands: [left, right],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -904,6 +908,7 @@ mod tests {
                     make_const(2, 65, 8),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let config = TypeRecoveryConfig::default();
@@ -929,6 +934,7 @@ mod tests {
                     make_cmp(2, Opcode::CmpEq, 0, 1),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let config = TypeRecoveryConfig::default();
@@ -948,6 +954,7 @@ mod tests {
                     make_load(1, 0, 32),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let config = TypeRecoveryConfig::default();
@@ -971,6 +978,7 @@ mod tests {
                     make_cmp(2, Opcode::CmpLtS, 0, 1),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let config = TypeRecoveryConfig::default();
@@ -996,6 +1004,7 @@ mod tests {
                     make_add(3, 2, 1, 32),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let config = TypeRecoveryConfig::default();

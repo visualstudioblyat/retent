@@ -507,41 +507,49 @@ mod tests {
 
     fn make_const(id: u32, value: i64) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::Const,
             width: 64,
             result: id,
             operands: [value as u32, (value >> 32) as u32],
             origin: 0,
+            ..Default::default()
         }
     }
 
     fn make_call(id: u32, target: u32) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::Call,
             width: 64,
             result: id,
             operands: [target, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
     fn make_arg(id: u32, which: u32) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::Arg,
             width: 64,
             result: id,
             operands: [which, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
     fn make_return(id: u32) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::Return,
             width: 0,
             result: id,
             operands: [0, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -558,6 +566,7 @@ mod tests {
                     make_return(2),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
 
@@ -593,6 +602,7 @@ mod tests {
                     make_return(2),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
 
@@ -622,11 +632,12 @@ mod tests {
                     make_return(3),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
 
         let count = estimate_param_count(&ir, &SYSV_AMD64);
-        assert_eq!(count, 2);
+        assert_eq!(count, 3); // Arg(0)=RDI, Arg(1)=RSI, Arg(2)=RDX → 3 params
     }
 
     #[test]

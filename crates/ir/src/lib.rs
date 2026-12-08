@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 /// An opcode in the IR. Table-driven — each architecture maps its
 /// native instructions to these opcodes via a generated table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum Opcode {
     // Arithmetic
@@ -24,10 +24,13 @@ pub enum Opcode {
     // Conversion
     Extend, Truncate, ZeroExtend, SignExtend,
     // Special
-    Phi, Const, Arg, Undefined, Opaque,
+    Phi, Const, Arg,
+    #[default]
+    Undefined,
+    Opaque,
 }
 
-/// A single IR effect. Packed to 16 bytes.
+/// A single IR effect.
 /// Operands reference other values by index, not by pointer.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Effect {
@@ -37,15 +40,49 @@ pub struct Effect {
     pub operands: [ValueId; 2],
     /// Source address in the original binary.
     pub origin: u32,
+    /// Which register this effect writes to, if any.
+    /// 0=RAX, 1=RCX, 2=RDX, 3=RBX, 4=RSP, 5=RBP, 6=RSI, 7=RDI, 8-15=R8-R15. 255=none.
+    pub reg: u8,
+}
+
+impl Default for Effect {
+    fn default() -> Self {
+        Self {
+            opcode: Opcode::Undefined,
+            width: 0,
+            result: 0,
+            operands: [0, 0],
+            origin: 0,
+            reg: reg::NONE,
+        }
+    }
+}
+
+/// x86-64 register indices for Effect.reg
+pub mod reg {
+    pub const RAX: u8 = 0;
+    pub const RCX: u8 = 1;
+    pub const RDX: u8 = 2;
+    pub const RBX: u8 = 3;
+    pub const RSP: u8 = 4;
+    pub const RBP: u8 = 5;
+    pub const RSI: u8 = 6;
+    pub const RDI: u8 = 7;
+    pub const R8: u8 = 8;
+    pub const R9: u8 = 9;
+    pub const NONE: u8 = 255;
 }
 
 /// A basic block in the CFG.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Block {
     pub id: BlockId,
     pub address: Address,
     pub effects: Vec<Effect>,
     pub successors: Vec<BlockId>,
+    /// Register state at block exit: register index → ValueId.
+    /// Only populated for registers that were written in this block.
+    pub exit_regs: Vec<(u8, ValueId)>,
 }
 
 /// A function's IR — the full control flow graph.

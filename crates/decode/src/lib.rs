@@ -85,6 +85,7 @@ pub fn decode_function_with_imports(bytes: &[u8], base_address: u64, got_names: 
             result: v,
             operands: [i as u32, 0],
             origin: 0,
+            reg: iced_reg_to_idx(reg),
         });
     }
     // RSP: internal value, not an Arg effect — invisible to the decompiler as a parameter
@@ -123,11 +124,17 @@ pub fn decode_function_with_imports(bytes: &[u8], base_address: u64, got_names: 
         }
         effects.extend(ctx.effects);
 
+        let exit_regs: Vec<(u8, ValueId)> = ctx.regs.iter()
+            .map(|(&reg, &val)| (iced_reg_to_idx(reg), val))
+            .filter(|(idx, _)| *idx != retent_ir::reg::NONE)
+            .collect();
+
         blocks.push(Block {
             id: bi as BlockId,
             address: leader,
             effects,
             successors,
+            exit_regs,
         });
     }
 
@@ -263,6 +270,22 @@ const NORETURN_FUNCTIONS: &[&str] = &[
     "longjmp", "siglongjmp", "__longjmp_chk",
 ];
 
+fn iced_reg_to_idx(reg: Register) -> u8 {
+    match reg.full_register() {
+        Register::RAX => retent_ir::reg::RAX,
+        Register::RCX => retent_ir::reg::RCX,
+        Register::RDX => retent_ir::reg::RDX,
+        Register::RBX => retent_ir::reg::RBX,
+        Register::RSP => retent_ir::reg::RSP,
+        Register::RBP => retent_ir::reg::RBP,
+        Register::RSI => retent_ir::reg::RSI,
+        Register::RDI => retent_ir::reg::RDI,
+        Register::R8 => retent_ir::reg::R8,
+        Register::R9 => retent_ir::reg::R9,
+        _ => retent_ir::reg::NONE,
+    }
+}
+
 fn is_noreturn_call_with_got(ins: &Instruction, got_names: &std::collections::HashMap<u64, String>) -> bool {
     if ins.op_count() < 1 { return false; }
     // For indirect calls via GOT: call *[rip + disp]
@@ -379,6 +402,17 @@ impl LiftCtx {
         operands: [ValueId; 2],
         origin: u32,
     ) -> ValueId {
+        self.emit_reg(opcode, width, operands, origin, retent_ir::reg::NONE)
+    }
+
+    fn emit_reg(
+        &mut self,
+        opcode: Opcode,
+        width: u16,
+        operands: [ValueId; 2],
+        origin: u32,
+        reg: u8,
+    ) -> ValueId {
         let result = self.alloc();
         self.effects.push(Effect {
             opcode,
@@ -386,6 +420,7 @@ impl LiftCtx {
             result,
             operands,
             origin,
+            reg,
         });
         result
     }
@@ -417,6 +452,10 @@ impl LiftCtx {
     fn write_reg(&mut self, reg: Register, val: ValueId) {
         if reg != Register::None {
             self.regs.insert(reg.full_register(), val);
+            // Tag the effect that produced this value with the register.
+            if let Some(eff) = self.effects.iter_mut().rev().find(|e| e.result == val) {
+                eff.reg = iced_reg_to_idx(reg);
+            }
         }
     }
 

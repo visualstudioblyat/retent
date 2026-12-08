@@ -948,6 +948,7 @@ mod tests {
                         result: 0,
                         operands: [0, 0], // frame pointer
                         origin: 0,
+                        ..Default::default()
                     },
                     Effect {
                         opcode: Opcode::Const,
@@ -955,6 +956,7 @@ mod tests {
                         result: 1,
                         operands: [42, 0],
                         origin: 0,
+                        ..Default::default()
                     },
                     Effect {
                         opcode: Opcode::Return,
@@ -962,9 +964,11 @@ mod tests {
                         result: 2,
                         operands: [1, 0],
                         origin: 0,
+                        ..Default::default()
                     },
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         }
     }

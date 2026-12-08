@@ -178,6 +178,7 @@ impl FunctionBuilder {
             address,
             effects: Vec::new(),
             successors: Vec::new(),
+            ..Default::default()
         });
         self.current_block = Some(self.blocks.len() - 1);
     }

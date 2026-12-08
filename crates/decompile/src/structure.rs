@@ -820,41 +820,49 @@ mod tests {
 
     fn make_branch(id: u32) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::Branch,
             width: 0,
             result: id,
             operands: [0, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
     fn make_cond_branch(id: u32, cond: u32) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::CondBranch,
             width: 0,
             result: id,
             operands: [cond, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
     fn make_const(id: u32, val: i64) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::Const,
             width: 32,
             result: id,
             operands: [val as u32, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
     fn make_return(id: u32) -> Effect {
         Effect {
+            reg: retent_ir::reg::NONE,
             opcode: Opcode::Return,
             width: 0,
             result: id,
             operands: [0, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -877,6 +885,7 @@ mod tests {
                 address: 0x1000,
                 effects: vec![make_return(0)],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let regions = structure_cfg(&ir);
@@ -901,24 +910,28 @@ mod tests {
                     address: 0x1000,
                     effects: vec![make_const(0, 1), make_cond_branch(1, 0)],
                     successors: vec![1, 2],
+                    ..Default::default()
                 },
                 Block {
                     id: 1,
                     address: 0x1010,
                     effects: vec![make_branch(10)],
                     successors: vec![3],
+                    ..Default::default()
                 },
                 Block {
                     id: 2,
                     address: 0x1020,
                     effects: vec![make_branch(20)],
                     successors: vec![3],
+                    ..Default::default()
                 },
                 Block {
                     id: 3,
                     address: 0x1030,
                     effects: vec![make_return(30)],
                     successors: vec![],
+                    ..Default::default()
                 },
             ],
         };
@@ -941,18 +954,21 @@ mod tests {
                     address: 0x1000,
                     effects: vec![make_const(0, 1), make_cond_branch(1, 0)],
                     successors: vec![1, 2],
+                    ..Default::default()
                 },
                 Block {
                     id: 1,
                     address: 0x1010,
                     effects: vec![make_branch(10)],
                     successors: vec![0],
+                    ..Default::default()
                 },
                 Block {
                     id: 2,
                     address: 0x1020,
                     effects: vec![make_return(20)],
                     successors: vec![],
+                    ..Default::default()
                 },
             ],
         };
@@ -976,18 +992,21 @@ mod tests {
                     address: 0x1000,
                     effects: vec![make_const(0, 1), make_cond_branch(1, 0)],
                     successors: vec![1, 2],
+                    ..Default::default()
                 },
                 Block {
                     id: 1,
                     address: 0x1010,
                     effects: vec![make_return(10)],
                     successors: vec![],
+                    ..Default::default()
                 },
                 Block {
                     id: 2,
                     address: 0x1020,
                     effects: vec![make_return(20)],
                     successors: vec![],
+                    ..Default::default()
                 },
             ],
         };

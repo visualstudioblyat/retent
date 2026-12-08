@@ -228,6 +228,7 @@ mod tests {
             result: id,
             operands: [value as u32, (value >> 32) as u32],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -238,6 +239,7 @@ mod tests {
             result: id,
             operands: [which, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -248,6 +250,7 @@ mod tests {
             result: id,
             operands: [left, right],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -258,6 +261,7 @@ mod tests {
             result: id,
             operands: [left, right],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -268,6 +272,7 @@ mod tests {
             result: id,
             operands: [addr, 0],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -278,6 +283,7 @@ mod tests {
             result: id,
             operands: [addr, val],
             origin: 0,
+            ..Default::default()
         }
     }
 
@@ -296,6 +302,7 @@ mod tests {
                     make_load(3, 2, 64),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let layout = discover(&ir);
@@ -322,6 +329,7 @@ mod tests {
                     make_load(6, 5, 32), // 4 bytes at -14
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let layout = discover(&ir);
@@ -344,6 +352,7 @@ mod tests {
                     make_store(3, 2, 0, 32), // 4 bytes at fp-32
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let layout = discover(&ir);
@@ -367,6 +376,7 @@ mod tests {
                     make_load(3, 2, 64),
                 ],
                 successors: vec![],
+                ..Default::default()
             }],
         };
         let layout = discover(&ir);
