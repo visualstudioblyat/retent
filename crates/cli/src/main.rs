@@ -2,7 +2,7 @@ use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
     std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
+        .stack_size(256 * 1024 * 1024)
         .spawn(real_main)
         .expect("spawn")
         .join()

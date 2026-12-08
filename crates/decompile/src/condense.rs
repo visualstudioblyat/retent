@@ -452,10 +452,7 @@ fn fold_single_use(func: &mut SsaFunction) {
                     Expr::Var(_)
                         | Expr::Const(..)
                         | Expr::Raw(_)
-                        | Expr::Load { .. }
-                        | Expr::Arrow { .. }
-                        | Expr::Field { .. }
-                );
+                ) || (matches!(expr, Expr::Arrow { .. } | Expr::Field { .. }) && expr_depth(expr) <= 2);
                 if (uses == 1 || (uses > 0 && cheap))
                     && expr_depth(expr) < MAX_FOLD_DEPTH
                 {

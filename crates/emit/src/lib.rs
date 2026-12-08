@@ -373,18 +373,23 @@ impl<'a> EmitCtx<'a> {
         if self.func.blocks.len() > 150 {
             self.emit_flat_blocks();
         } else {
-            // Try structured emit; fall back to flat if it overflows.
-            let saved_output = self.output.clone();
-            let saved_indent = self.indent;
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let regions = structure_cfg(self.func);
-                let regions = reduce_gotos(regions);
+            // Try structured emit in a separate thread with bounded stack.
+            // If structuring overflows (infinite recursion on complex CFGs),
+            // the thread dies and we fall back to flat emit.
+            let func_clone = self.func.clone();
+            let structured = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024) // 8MB — enough for real cases, dies on infinite recursion
+                .spawn(move || {
+                    let regions = structure_cfg(&func_clone);
+                    reduce_gotos(regions)
+                })
+                .ok()
+                .and_then(|h| h.join().ok());
+
+            if let Some(regions) = structured {
                 self.emit_regions(&regions);
-            }));
-            if result.is_err() {
-                // Stack overflow in structuring/emit — fall back to flat blocks.
-                self.output = saved_output;
-                self.indent = saved_indent;
+            } else {
+                // Structuring failed (stack overflow or panic) — flat emit.
                 self.emit_flat_blocks();
             }
         }

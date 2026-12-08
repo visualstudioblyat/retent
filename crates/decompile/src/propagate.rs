@@ -207,10 +207,12 @@ fn collect_single_use_defs(
                 Statement::Assign { dst, expr } => {
                     let uses = use_counts.get(dst).copied().unwrap_or(0);
                     // Single-use: always inline.
-                    // Multi-use but cheap (Arrow, Field, Var, Const): also inline.
-                    // Arrow expressions like arg0->field_a8 are always more readable
-                    // than tmp_101, even when used in multiple places.
-                    if uses == 1 || (uses > 0 && is_cheap(expr)) {
+                    // Multi-use: only for trivial expressions (Var, Const, Raw)
+                    // and shallow Arrow/Field (depth <= 2). Load can be deep.
+                    let trivial = matches!(expr, Expr::Var(_) | Expr::Const(..) | Expr::Raw(_));
+                    let shallow_field = matches!(expr, Expr::Arrow { .. } | Expr::Field { .. })
+                        && expr_depth(expr) <= 2;
+                    if uses == 1 || (uses > 0 && (trivial || shallow_field)) {
                         defs.insert(
                             *dst,
                             DefInfo {
