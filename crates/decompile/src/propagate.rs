@@ -205,7 +205,12 @@ fn collect_single_use_defs(
         for stmt in &block.stmts {
             match stmt {
                 Statement::Assign { dst, expr } => {
-                    if use_counts.get(dst).copied().unwrap_or(0) == 1 {
+                    let uses = use_counts.get(dst).copied().unwrap_or(0);
+                    // Single-use: always inline.
+                    // Multi-use but cheap (Arrow, Field, Var, Const): also inline.
+                    // Arrow expressions like arg0->field_a8 are always more readable
+                    // than tmp_101, even when used in multiple places.
+                    if uses == 1 || (uses > 0 && is_cheap(expr)) {
                         defs.insert(
                             *dst,
                             DefInfo {
