@@ -1,6 +1,15 @@
 use std::path::Path;
 
 fn main() -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(real_main)
+        .expect("spawn")
+        .join()
+        .unwrap()
+}
+
+fn real_main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
         eprintln!("usage: retent decompile <binary> <0xaddr|name>");

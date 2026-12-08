@@ -185,9 +185,37 @@ impl<'a> EmitCtx<'a> {
             return;
         }
 
-        // Try structured emission via the control flow analysis.
-        let regions = structure_cfg(self.func);
-        self.emit_regions(&regions);
+        if self.func.blocks.len() > 100 {
+            // Large functions: emit flat blocks with gotos to avoid stack overflow.
+            self.emit_flat_blocks();
+        } else {
+            let regions = structure_cfg(self.func);
+            self.emit_regions(&regions);
+        }
+    }
+
+    fn emit_flat_blocks(&mut self) {
+        for block in &self.func.blocks {
+            self.line(&format!("L{}:", block.id));
+            for stmt in &block.stmts {
+                self.emit_statement(stmt);
+            }
+            match &block.terminator {
+                Terminator::Return => {
+                    self.line("return;");
+                }
+                Terminator::CondBranch { condition, true_block, false_block } => {
+                    self.line(&format!("if ({}) goto L{}; else goto L{};",
+                        self.fmt_expr(condition), true_block, false_block));
+                }
+                Terminator::Branch(target) => {
+                    self.line(&format!("goto L{};", target));
+                }
+                Terminator::Unreachable => {
+                    self.line("__builtin_unreachable();");
+                }
+            }
+        }
     }
 
     fn emit_regions(&mut self, regions: &[Region]) {
@@ -441,13 +469,17 @@ pub fn format_ctype(ty: &CType) -> String {
     }
 }
 
-/// Map a byte width to a pointer-cast type for store emission.
+/// Map a width (in bits) to a pointer-cast type for store emission.
 fn width_to_ptr_type(width: u16) -> &'static str {
     match width {
+        8 => "uint8_t",
+        16 => "uint16_t",
+        32 => "uint32_t",
+        64 => "uint64_t",
+        // Also handle byte widths for backwards compat
         1 => "uint8_t",
         2 => "uint16_t",
         4 => "uint32_t",
-        8 => "uint64_t",
         _ => "void",
     }
 }

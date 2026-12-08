@@ -124,12 +124,13 @@ pub fn decompile(
 /// Build the DecompiledFunction from the pipeline results.
 fn build_function(
     ctx: &PipelineCtx,
-    _symbol_lookup: &dyn Fn(Address) -> Option<String>,
+    symbol_lookup: &dyn Fn(Address) -> Option<String>,
 ) -> DecompiledFunction {
     let name = ctx
         .config
         .function_name
         .clone()
+        .or_else(|| symbol_lookup(ctx.ir.entry))
         .unwrap_or_else(|| format!("sub_{:x}", ctx.ir.entry));
 
     // Build parameters from the calling convention.

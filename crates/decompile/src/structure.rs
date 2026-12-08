@@ -205,16 +205,28 @@ impl IntervalStructurer {
         }
     }
 
-    fn dfs_postorder(&self, block: BlockId, visited: &mut Vec<bool>, order: &mut Vec<BlockId>) {
-        let idx = block as usize;
-        if idx >= self.num_blocks || visited[idx] {
-            return;
+    fn dfs_postorder(&self, start: BlockId, visited: &mut Vec<bool>, order: &mut Vec<BlockId>) {
+        let mut stack: Vec<(BlockId, bool)> = vec![(start, false)];
+        while let Some((block, children_done)) = stack.pop() {
+            let idx = block as usize;
+            if idx >= self.num_blocks {
+                continue;
+            }
+            if children_done {
+                order.push(block);
+                continue;
+            }
+            if visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            stack.push((block, true));
+            for &succ in self.successors[idx].iter().rev() {
+                if (succ as usize) < self.num_blocks && !visited[succ as usize] {
+                    stack.push((succ, false));
+                }
+            }
         }
-        visited[idx] = true;
-        for &succ in &self.successors[idx] {
-            self.dfs_postorder(succ, visited, order);
-        }
-        order.push(block);
     }
 
     /// Cooper-Harvey-Kennedy dominator computation.

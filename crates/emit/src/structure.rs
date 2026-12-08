@@ -161,17 +161,30 @@ impl<'a> StructureCtx<'a> {
         }
     }
 
-    fn dfs_postorder(&self, block_id: BlockId, visited: &mut Vec<bool>, order: &mut Vec<BlockId>) {
-        let idx = block_id as usize;
-        if idx >= visited.len() || visited[idx] {
-            return;
+    fn dfs_postorder(&self, start: BlockId, visited: &mut Vec<bool>, order: &mut Vec<BlockId>) {
+        // Iterative DFS to avoid stack overflow on large functions.
+        let mut stack: Vec<(BlockId, bool)> = vec![(start, false)];
+        while let Some((block_id, children_done)) = stack.pop() {
+            let idx = block_id as usize;
+            if idx >= visited.len() {
+                continue;
+            }
+            if children_done {
+                order.push(block_id);
+                continue;
+            }
+            if visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            stack.push((block_id, true)); // revisit for postorder
+            let block = &self.func.blocks[idx];
+            for succ in Self::succ_ids(block).into_iter().rev() {
+                if (succ as usize) < visited.len() && !visited[succ as usize] {
+                    stack.push((succ, false));
+                }
+            }
         }
-        visited[idx] = true;
-        let block = &self.func.blocks[idx];
-        for succ in Self::succ_ids(block) {
-            self.dfs_postorder(succ, visited, order);
-        }
-        order.push(block_id);
     }
 
     fn detect_loops(&mut self) {
