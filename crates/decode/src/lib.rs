@@ -63,15 +63,15 @@ pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
     // Global value counter shared across all blocks — prevents ValueId collisions.
     let mut global_next_val: ValueId = 1;
 
-    // Entry block gets Arg effects for the 6 SysV AMD64 parameter registers + rsp.
-    // This seeds the register file so downstream SSA can track data flow.
+    // Entry block gets Arg effects for the 6 SysV AMD64 parameter registers.
+    // RSP is tracked internally but NOT emitted as a parameter.
     let mut entry_regs: BTreeMap<Register, ValueId> = BTreeMap::new();
     let mut entry_effects: Vec<Effect> = Vec::new();
-    for (i, &reg) in [
+    let param_regs = [
         Register::RDI, Register::RSI, Register::RDX,
         Register::RCX, Register::R8, Register::R9,
-        Register::RSP,
-    ].iter().enumerate() {
+    ];
+    for (i, &reg) in param_regs.iter().enumerate() {
         let v = global_next_val;
         global_next_val += 1;
         entry_regs.insert(reg, v);
@@ -83,6 +83,10 @@ pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
             origin: 0,
         });
     }
+    // RSP: internal value, not an Arg effect — invisible to the decompiler as a parameter
+    let rsp_val = global_next_val;
+    global_next_val += 1;
+    entry_regs.insert(Register::RSP, rsp_val);
 
     for (bi, &leader) in leader_addrs.iter().enumerate() {
         let Some(&start) = addr_to_idx.get(&leader) else {
@@ -440,6 +444,11 @@ impl LiftCtx {
         let scale = ins.memory_index_scale();
         let disp = ins.memory_displacement64();
 
+        // fs:0x28 — stack canary load. Emit as a special constant.
+        if ins.segment_prefix() == Register::FS && disp == 0x28 {
+            return self.emit_const(0x28, 64, origin);
+        }
+
         // RIP-relative: iced-x86 stores the absolute target in `disp`.
         if base == Register::RIP {
             return self.emit_const(disp, 64, origin);
@@ -620,6 +629,48 @@ fn lift_binop(
         ctx.emit(Opcode::Opaque, width, [0, 0], origin);
         return;
     }
+
+    // Detect self-operations on the same register (before reading operands)
+    let same_reg = ins.op_kind(0) == OpKind::Register
+        && ins.op_kind(1) == OpKind::Register
+        && ins.op_register(0) == ins.op_register(1);
+
+    if same_reg {
+        match opcode {
+            // XOR reg, reg → zero the register
+            Opcode::Xor => {
+                let zero = ctx.emit_const(0, width, origin);
+                ctx.flags = FlagOrigin::Result { value: zero };
+                if writes {
+                    ctx.write_reg(ins.op_register(0), zero);
+                }
+                return;
+            }
+            // SUB reg, reg → zero (also used by CMP reg, reg)
+            Opcode::Sub => {
+                let left = ctx.read_reg(ins.op_register(0));
+                if writes {
+                    let zero = ctx.emit_const(0, width, origin);
+                    ctx.flags = FlagOrigin::Cmp { left, right: left };
+                    ctx.write_reg(ins.op_register(0), zero);
+                } else {
+                    // CMP reg, reg — always equal, flags say so
+                    ctx.flags = FlagOrigin::Cmp { left, right: left };
+                }
+                return;
+            }
+            // AND reg, reg (also TEST reg, reg) → identity, flags on value
+            Opcode::And => {
+                let val = ctx.read_reg(ins.op_register(0));
+                ctx.flags = FlagOrigin::Result { value: val };
+                // AND reg, reg = identity, no need to write back
+                // TEST reg, reg = no writeback anyway
+                return;
+            }
+            _ => {} // fall through to normal handling
+        }
+    }
+
     let (left, dest) = ctx.read_dst(ins, width, origin);
     let right = ctx.read_src(ins, 1, width, origin);
     let result = ctx.emit(opcode, width, [left, right], origin);
@@ -640,28 +691,48 @@ fn lift_lea(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
     ctx.write_reg(ins.op_register(0), addr);
 }
 
-/// PUSH src -- decrement RSP, then store value.
+/// PUSH src -- callee-save pushes are suppressed (only RSP is updated).
+/// Other pushes emit the full sub+store.
 fn lift_push(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
     let width = push_pop_width(ins);
-    let val = ctx.read_src(ins, 0, width, origin);
+    // Suppress callee-save register pushes — they're ABI noise.
+    // Only update RSP tracking.
     let rsp = ctx.read_reg(Register::RSP);
     let size = ctx.emit_const(width as u64 / 8, 64, origin);
     let new_rsp = ctx.emit(Opcode::Sub, 64, [rsp, size], origin);
+    if ins.op_kind(0) == OpKind::Register && is_callee_save(ins.op_register(0)) {
+        // Callee-save push: just track RSP, don't emit store
+        ctx.write_reg(Register::RSP, new_rsp);
+        return;
+    }
+    let val = ctx.read_src(ins, 0, width, origin);
     ctx.emit(Opcode::Store, width, [new_rsp, val], origin);
     ctx.write_reg(Register::RSP, new_rsp);
 }
 
-/// POP dst -- load value from [RSP], then increment RSP.
+/// POP dst -- callee-save pops are suppressed.
 fn lift_pop(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
     let width = push_pop_width(ins);
     let rsp = ctx.read_reg(Register::RSP);
-    let val = ctx.emit(Opcode::Load, width, [rsp, 0], origin);
     let size = ctx.emit_const(width as u64 / 8, 64, origin);
     let new_rsp = ctx.emit(Opcode::Add, 64, [rsp, size], origin);
     ctx.write_reg(Register::RSP, new_rsp);
     if ins.op_kind(0) == OpKind::Register {
+        if is_callee_save(ins.op_register(0)) {
+            // Callee-save pop: just track RSP, don't emit load
+            return;
+        }
+        let val = ctx.emit(Opcode::Load, width, [rsp, 0], origin);
         ctx.write_reg(ins.op_register(0), val);
     }
+}
+
+fn is_callee_save(reg: Register) -> bool {
+    let full = reg.full_register();
+    matches!(full,
+        Register::RBX | Register::RBP | Register::R12 |
+        Register::R13 | Register::R14 | Register::R15
+    )
 }
 
 /// JMP -- unconditional branch (direct or indirect).
@@ -891,13 +962,13 @@ mod tests {
         let code = [0x90, 0xc3];
         let ir = decode_function(&code, 0x1000);
         assert_eq!(ir.blocks.len(), 1);
-        // Only the Return effect should be present (NOP emits nothing).
-        assert_eq!(
-            ir.blocks[0].effects.len(),
-            1,
-            "NOP should produce no effects",
-        );
-        assert_eq!(ir.blocks[0].effects[0].opcode, Opcode::Return);
+        // Entry block has 6 Arg effects (SysV params) + Return.
+        // NOP itself emits nothing — verify Return is the last non-Arg effect.
+        let non_arg: Vec<_> = ir.blocks[0].effects.iter()
+            .filter(|e| e.opcode != Opcode::Arg)
+            .collect();
+        assert_eq!(non_arg.len(), 1, "NOP should produce no non-Arg effects");
+        assert_eq!(non_arg[0].opcode, Opcode::Return);
     }
 
     #[test]
