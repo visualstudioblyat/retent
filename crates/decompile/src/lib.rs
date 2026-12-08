@@ -17,8 +17,10 @@ pub mod calls;
 pub mod condense;
 pub mod function;
 pub mod idioms;
+pub mod propagate;
 pub mod sccp;
 pub mod structure;
+pub mod structs;
 pub mod types;
 
 use std::collections::HashMap;
@@ -140,6 +142,12 @@ pub fn decompile_with_strings(
 
     // Stage 4c: SCCP — sparse conditional constant propagation.
     sccp::propagate(&mut result.inner);
+
+    // Stage 4d: Expression propagation — multi-pass forward substitution.
+    propagate::propagate(&mut result.inner);
+
+    // Stage 4e: Struct recovery — group pointer+offset patterns into struct fields.
+    structs::recover(&mut result.inner);
 
     // Stage 5: Condense — fold temporaries, suppress noise, resolve strings.
     condense::condense_with_strings_and_frame(&mut result.inner, string_resolver, frame_info);
