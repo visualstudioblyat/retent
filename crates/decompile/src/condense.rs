@@ -746,9 +746,14 @@ fn remove_dead_locals(func: &mut SsaFunction) {
         if !used.contains(&local.id) {
             return false; // Not used at all — dead
         }
-        // Keep stack slots and named locals always
-        if matches!(local.source, LocalSource::StackSlot { .. }) || local.name.is_some() {
+        // Keep stack slots always (they represent real memory locations).
+        if matches!(local.source, LocalSource::StackSlot { .. }) {
             return true;
+        }
+        // Named register locals: keep only if assigned in the body.
+        // Read-only register references (rsp, rdx) don't need declarations.
+        if local.name.is_some() {
+            return assigned.contains(&local.id);
         }
         // Keep if it's assigned in the body
         assigned.contains(&local.id)
