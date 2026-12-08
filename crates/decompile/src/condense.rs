@@ -342,13 +342,25 @@ fn eliminate_dead_stmts(func: &mut SsaFunction) {
 
     for block in &mut func.blocks {
         block.stmts.retain(|stmt| {
-            if let Statement::Assign { dst, .. } = stmt {
+            if let Statement::Assign { dst, expr } = stmt {
                 if counts.get(dst).copied().unwrap_or(0) == 0 {
-                    return false;
+                    // Keep if expression has side effects (calls, stores).
+                    return has_side_effects(expr);
                 }
             }
             true
         });
+    }
+}
+
+fn has_side_effects(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { .. } => true,
+        Expr::BinOp { lhs, rhs, .. } => has_side_effects(lhs) || has_side_effects(rhs),
+        Expr::UnOp { operand, .. } => has_side_effects(operand),
+        Expr::Load { .. } => false, // reads are pure
+        Expr::Cast { expr, .. } => has_side_effects(expr),
+        _ => false,
     }
 }
 
