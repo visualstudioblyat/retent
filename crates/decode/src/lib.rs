@@ -940,6 +940,12 @@ fn lift_instruction(ctx: &mut LiftCtx, ins: &Instruction, base: u64) {
             lift_sse_zero_or_xor(ctx, ins, 128, origin);
         }
 
+        // -- SETcc -- set byte from flags ------------------------------------
+        Sete | Setne | Setl | Setle | Setg | Setge | Seta | Setae
+        | Setb | Setbe | Sets | Setns | Seto | Setno | Setp | Setnp => {
+            lift_setcc(ctx, ins, origin);
+        }
+
         // -- nops -----------------------------------------------------------
         Nop | Endbr64 | Endbr32 => { /* intentionally empty */ }
 
@@ -1130,6 +1136,47 @@ fn lift_call(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
 fn lift_jcc(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
     let cond = ctx.emit_condition(ins.mnemonic(), origin);
     ctx.emit(Opcode::CondBranch, 1, [cond, 0], origin);
+}
+
+/// SETcc -- set byte to 0 or 1 based on flags.
+fn lift_setcc(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
+    let jcc = setcc_to_jcc(ins.mnemonic());
+    let cond = ctx.emit_condition(jcc, origin);
+    // The condition is a 1-bit boolean; zero-extend to 8 bits for the byte result.
+    let result = ctx.emit(Opcode::ZeroExtend, 8, [cond, 0], origin);
+    match ins.op_kind(0) {
+        OpKind::Register => ctx.write_reg(ins.op_register(0), result),
+        OpKind::Memory => {
+            let addr = ctx.compute_mem_addr(ins, origin);
+            ctx.emit(Opcode::Store, 8, [addr, result], origin);
+        }
+        _ => {}
+    }
+}
+
+/// Map a SETcc mnemonic to its corresponding Jcc mnemonic so we can
+/// reuse the existing condition-emission logic.
+fn setcc_to_jcc(m: Mnemonic) -> Mnemonic {
+    use Mnemonic::*;
+    match m {
+        Sete => Je,
+        Setne => Jne,
+        Setl => Jl,
+        Setle => Jle,
+        Setg => Jg,
+        Setge => Jge,
+        Seta => Ja,
+        Setae => Jae,
+        Setb => Jb,
+        Setbe => Jbe,
+        Sets => Js,
+        Setns => Jns,
+        Seto => Jo,
+        Setno => Jno,
+        Setp => Jp,
+        Setnp => Jnp,
+        _ => unreachable!("setcc_to_jcc called with non-SETcc mnemonic"),
+    }
 }
 
 /// SSE move: memory→register (Load), register→memory (Store), or register→register (copy).
