@@ -6,3 +6,8 @@ edition.workspace = true
 [dependencies]
 retent-types = { path = "../types" }
 retent-ir = { path = "../ir" }
+sha2 = "0.10"
+anyhow = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
