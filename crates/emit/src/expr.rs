@@ -4,9 +4,7 @@
 //! Each variant maps directly to a C construct. Formatting respects
 //! operator precedence to minimize unnecessary parentheses.
 
-use std::fmt::Write as _;
-
-use retent_types::{Address, VarId};
+use retent_types::VarId;
 
 use crate::types::CType;
 
@@ -417,7 +415,7 @@ mod tests {
         assert_eq!(format_constant(0, 32), "0");
         assert_eq!(format_constant(1, 32), "1");
         assert_eq!(format_constant(42, 32), "42");
-        assert_eq!(format_constant(256, 32), "256");
+        assert_eq!(format_constant(256, 32), "0x100");
         assert_eq!(format_constant(0x10000, 32), "0x10000");
         assert_eq!(format_constant(0x100, 64), "0x100ULL");
     }

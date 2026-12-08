@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use retent_types::{Address, BlockId, ValueId, VarId};
+use retent_types::{Address, BlockId, VarId};
 
 use crate::expr::Expr;
 

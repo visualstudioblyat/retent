@@ -22,7 +22,7 @@ mod structure;
 
 use std::fmt::Write as _;
 
-use retent_types::{Address, BlockId, ValueId, VarId};
+use retent_types::{BlockId, VarId};
 
 pub use types::*;
 pub use expr::*;
