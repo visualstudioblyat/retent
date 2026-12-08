@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 retent-types = { path = "../types" }
 retent-ir = { path = "../ir" }
-iced-x86 = "1.21"
+iced-x86 = { version = "1", default-features = false, features = ["std", "decoder", "instr_info"] }
 
 [dev-dependencies]
 retent-loader = { path = "../loader" }

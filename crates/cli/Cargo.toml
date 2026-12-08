@@ -12,9 +12,7 @@ retent-types = { path = "../types" }
 retent-ir = { path = "../ir" }
 retent-ssa = { path = "../ssa" }
 retent-decode = { path = "../decode" }
-retent-decompile = { path = "../decompile" }
 retent-loader = { path = "../loader" }
 retent-store = { path = "../store" }
 retent-emit = { path = "../emit" }
-clap.workspace = true
 anyhow.workspace = true
