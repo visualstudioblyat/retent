@@ -102,12 +102,63 @@ pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
 // ---------------------------------------------------------------------------
 
 fn decode_all(bytes: &[u8], ip: u64) -> Vec<Instruction> {
-    let mut dec = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
-    let mut out = Vec::new();
-    while dec.can_decode() {
-        out.push(dec.decode());
+    // Recursive descent: only decode reachable instructions starting from ip.
+    // Follow conditional/unconditional branches but NOT call targets.
+    // Stop at ret/hlt/invalid instructions.
+    use std::collections::VecDeque;
+
+    let end_addr = ip + bytes.len() as u64;
+    let mut decoded: BTreeMap<u64, Instruction> = BTreeMap::new();
+    let mut queue: VecDeque<u64> = VecDeque::new();
+    let mut visited: BTreeSet<u64> = BTreeSet::new();
+    queue.push_back(ip);
+
+    while let Some(addr) = queue.pop_front() {
+        if visited.contains(&addr) || addr < ip || addr >= end_addr {
+            continue;
+        }
+        visited.insert(addr);
+
+        let offset = (addr - ip) as usize;
+        let mut dec = Decoder::with_ip(64, &bytes[offset..], addr, DecoderOptions::NONE);
+
+        while dec.can_decode() {
+            let ins = dec.decode();
+            if ins.is_invalid() {
+                break;
+            }
+            let ins_addr = ins.ip();
+            if decoded.contains_key(&ins_addr) {
+                break; // Already decoded this instruction from another path
+            }
+            decoded.insert(ins_addr, ins);
+
+            match ins.flow_control() {
+                FlowControl::Return => break, // Function boundary — STOP
+                FlowControl::UnconditionalBranch => {
+                    if let Some(t) = near_target(&ins) {
+                        queue.push_back(t); // Follow the jump
+                    }
+                    break; // Don't fall through after unconditional jump
+                }
+                FlowControl::ConditionalBranch => {
+                    if let Some(t) = near_target(&ins) {
+                        queue.push_back(t); // Follow the taken branch
+                    }
+                    queue.push_back(ins.next_ip()); // Follow the fall-through
+                    break; // Both paths are queued, stop linear decode here
+                }
+                FlowControl::IndirectBranch => break, // Can't follow — stop
+                FlowControl::Call | FlowControl::IndirectCall => {
+                    // DON'T follow call targets — they're different functions.
+                    // Just continue to the next instruction (fall-through after call).
+                }
+                _ => {} // Sequential — keep going
+            }
+        }
     }
-    out
+
+    decoded.into_values().collect()
 }
 
 /// Collect the set of basic-block leader addresses.
@@ -139,9 +190,7 @@ fn find_leaders(instructions: &[Instruction], entry: u64) -> BTreeSet<u64> {
                 }
             }
             FlowControl::Return | FlowControl::IndirectBranch => {
-                if valid.contains(&ins.next_ip()) {
-                    leaders.insert(ins.next_ip());
-                }
+                // DON'T create a leader after ret — that's a different function.
             }
             _ => {}
         }
