@@ -30,8 +30,9 @@ fn real_main() -> anyhow::Result<()> {
         flirt_db.load(sigs);
     }
 
-    // 2. Find entry address
-    let entry = if target.starts_with("0x") {
+    // 2. Find target address (may be mid-function)
+    eprintln!("[eh_frame]  {} function boundaries", binary.functions.len());
+    let user_addr = if target.starts_with("0x") {
         u64::from_str_radix(&target[2..], 16)?
     } else {
         binary.symbols.iter()
@@ -40,19 +41,30 @@ fn real_main() -> anyhow::Result<()> {
             .ok_or_else(|| anyhow::anyhow!("'{}' not found", target))?
     };
 
-    // 3. Get code bytes — pass from entry point to end of file.
+    // 3. Resolve to function entry via .eh_frame boundaries
+    let entry = if let Some(func) = binary.containing_function(user_addr) {
+        if func.address != user_addr {
+            eprintln!("[eh_frame]  0x{:x} is mid-function, resolved to entry 0x{:x} (size 0x{:x})",
+                user_addr, func.address, func.size);
+        }
+        func.address
+    } else {
+        eprintln!("[eh_frame]  0x{:x} not in any known function, using as-is", user_addr);
+        user_addr
+    };
+
+    // 4. Get code bytes — pass from entry point to end of file.
     // This ensures jump tables in .rodata are accessible to the decoder.
     // For ELF with identity-mapped segments (vaddr == file_offset), this works directly.
     let code = &file_bytes[entry as usize..file_bytes.len().min(entry as usize + 0x100000)];
 
-    // 4. Build known function starts for tail call detection
-    let known_starts: std::collections::BTreeSet<u64> = binary.function_symbols()
-        .map(|s| s.address)
+    // 5. Build known function starts for tail call detection
+    let known_starts: std::collections::BTreeSet<u64> = binary.functions.iter()
+        .map(|f| f.address)
         .chain(binary.plt_map.keys().copied())
         .collect();
-    eprintln!("[decode]    {} known function starts", known_starts.len());
 
-    // 5. Decode to IR
+    // 6. Decode to IR
     let ir = retent_decode::decode_function_with_imports(code, entry, &binary.plt_map, &known_starts);
     eprintln!("[decode]    {} blocks, {} effects", ir.block_count(), ir.effect_count());
 
@@ -79,7 +91,7 @@ fn real_main() -> anyhow::Result<()> {
 
     // Symbol lookup: try symbol table first, then FLIRT matching on function bytes.
     let text_section = binary.sections.iter().find(|s| s.name == ".text");
-    let result = retent_decompile::decompile_with_strings(
+    let mut result = retent_decompile::decompile_with_strings(
         &ir, &ssa, &config,
         &|addr| {
             // 1. Known symbols (dynamic + PLT)
@@ -103,6 +115,14 @@ fn real_main() -> anyhow::Result<()> {
     );
     eprintln!("[decompile] {} params, {} locals, {} blocks",
         result.inner.params.len(), result.inner.locals.len(), result.inner.blocks.len());
+
+    // 7b. Resolve global data symbols (stdout, stderr, optarg, etc.)
+    // The plt_map contains both PLT stubs (functions) and GOT/COPY entries (data).
+    // When a Load from a known address appears, replace it with the symbol name.
+    let plt_map = &binary.plt_map;
+    retent_decompile::condense::resolve_global_names(&mut result.inner, &|addr| {
+        plt_map.get(&addr).cloned()
+    });
 
     // 8. Emit C
     let c_output = retent_emit::emit_c(&result.inner);
