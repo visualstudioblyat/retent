@@ -147,29 +147,45 @@ fn build_function(
     // Build basic blocks with high-level statements.
     let blocks = build_blocks(ctx);
 
-    // Collect all ValueIds from phi nodes and ensure they're declared as locals.
+    // Collect ALL referenced ValueIds and ensure they're declared.
     let mut declared: std::collections::HashSet<u32> = locals.iter().map(|l| l.id).collect();
     let param_ids: std::collections::HashSet<u32> = params.iter()
         .filter_map(|p| p.var_id)
         .collect();
+    // Gather from phi nodes
+    let mut need_decl: std::collections::HashSet<u32> = std::collections::HashSet::new();
     for phis in &ctx.ssa.phis {
         for phi in phis {
-            for &val in std::iter::once(&phi.result).chain(phi.operands.iter().map(|(_, v)| v)) {
-                if val != 0 && !declared.contains(&val) && !param_ids.contains(&val) {
-                    declared.insert(val);
-                    locals.push(Local {
-                        id: val,
-                        name: None,
-                        ty: CType::U64,
-                        source: LocalSource::Synthetic,
-                        initial_value: None,
-                    });
-                    local_meta.push(crate::function::LocalMeta {
-                        confidence: crate::function::TypeConfidence::Default,
-                        from_phi: true,
-                    });
-                }
+            need_decl.insert(phi.result);
+            for &(_, val) in &phi.operands {
+                if val != 0 { need_decl.insert(val); }
             }
+        }
+    }
+    // Gather from all IR effects — any value referenced but not declared
+    for block in &ctx.ir.blocks {
+        for eff in &block.effects {
+            need_decl.insert(eff.result);
+            for &op in &eff.operands {
+                if op != 0 { need_decl.insert(op); }
+            }
+        }
+    }
+    // Add declarations for any undeclared values
+    for val in need_decl {
+        if !declared.contains(&val) && !param_ids.contains(&val) {
+            declared.insert(val);
+            locals.push(Local {
+                id: val,
+                name: None,
+                ty: CType::U64,
+                source: LocalSource::Synthetic,
+                initial_value: None,
+            });
+            local_meta.push(crate::function::LocalMeta {
+                confidence: crate::function::TypeConfidence::Default,
+                from_phi: true,
+            });
         }
     }
 
