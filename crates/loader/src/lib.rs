@@ -149,6 +149,13 @@ pub struct Segment {
     pub executable: bool,
 }
 
+/// A function boundary discovered from .eh_frame FDE entries.
+#[derive(Debug, Clone, Copy)]
+pub struct FunctionEntry {
+    pub address: u64,
+    pub size: u64,
+}
+
 /// A fully parsed binary image.
 #[derive(Debug)]
 pub struct Binary {
@@ -162,6 +169,8 @@ pub struct Binary {
     pub segments: Vec<Segment>,
     /// PLT stub address → import name. For resolving call targets.
     pub plt_map: std::collections::HashMap<u64, String>,
+    /// Function boundaries from .eh_frame, sorted by address.
+    pub functions: Vec<FunctionEntry>,
 }
 
 // ---------------------------------------------------------------------------
@@ -190,6 +199,7 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Binary> {
     let exports = extract_exports(&obj);
     let segments = extract_segments(&obj);
     let plt_map = build_plt_map(&obj, &sections);
+    let functions = parse_eh_frame(&obj);
 
     Ok(Binary {
         format,
@@ -201,6 +211,7 @@ pub fn load_bytes(bytes: &[u8]) -> Result<Binary> {
         exports,
         segments,
         plt_map,
+        functions,
     })
 }
 

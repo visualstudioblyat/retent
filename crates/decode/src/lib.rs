@@ -32,11 +32,16 @@ use retent_types::{BlockId, ValueId};
 /// The decoder splits the byte stream into basic blocks by following
 /// control flow, then emits IR effects for each block.
 pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
-    decode_function_with_imports(bytes, base_address, &std::collections::HashMap::new())
+    decode_function_with_imports(bytes, base_address, &std::collections::HashMap::new(), &BTreeSet::new())
 }
 
-pub fn decode_function_with_imports(bytes: &[u8], base_address: u64, got_names: &std::collections::HashMap<u64, String>) -> FunctionIr {
-    let instructions = decode_all(bytes, base_address, got_names);
+pub fn decode_function_with_imports(
+    bytes: &[u8],
+    base_address: u64,
+    got_names: &std::collections::HashMap<u64, String>,
+    known_starts: &BTreeSet<u64>,
+) -> FunctionIr {
+    let (instructions, tail_call_sites) = decode_all(bytes, base_address, got_names, known_starts);
     if instructions.is_empty() {
         return FunctionIr {
             entry: base_address,
@@ -116,7 +121,28 @@ pub fn decode_function_with_imports(bytes: &[u8], base_address: u64, got_names: 
         global_next_val = ctx.next_val;
 
         let last = &slice[slice.len() - 1];
-        let successors = block_successors(last, &leader_to_block);
+        let is_tail = tail_call_sites.contains(&last.ip());
+        let successors = if is_tail {
+            vec![] // Tail call — no successors within this function
+        } else {
+            block_successors(last, &leader_to_block)
+        };
+
+        // For tail calls, rewrite the trailing Branch into Call + Return.
+        if is_tail {
+            if let Some(pos) = ctx.effects.iter().rposition(|e| e.opcode == Opcode::Branch) {
+                ctx.effects[pos].opcode = Opcode::Call;
+                let ret_val = ctx.alloc();
+                ctx.effects.push(Effect {
+                    opcode: Opcode::Return,
+                    width: 64,
+                    result: ret_val,
+                    operands: [0, 0],
+                    origin: ctx.effects[pos].origin,
+                    reg: retent_ir::reg::NONE,
+                });
+            }
+        }
 
         let mut effects = Vec::new();
         if bi == 0 {
@@ -148,7 +174,14 @@ pub fn decode_function_with_imports(bytes: &[u8], base_address: u64, got_names: 
 // Decode + block splitting
 // ---------------------------------------------------------------------------
 
-fn decode_all(bytes: &[u8], ip: u64, got_names: &std::collections::HashMap<u64, String>) -> Vec<Instruction> {
+/// Returns (instructions, tail_call_sites) where tail_call_sites contains the
+/// IP of each JMP instruction that was identified as a tail call.
+fn decode_all(
+    bytes: &[u8],
+    ip: u64,
+    got_names: &std::collections::HashMap<u64, String>,
+    known_starts: &BTreeSet<u64>,
+) -> (Vec<Instruction>, BTreeSet<u64>) {
     // Recursive descent: only decode reachable instructions starting from ip.
     // Follow conditional/unconditional branches but NOT call targets.
     // Stop at ret/hlt/invalid instructions.
@@ -158,6 +191,12 @@ fn decode_all(bytes: &[u8], ip: u64, got_names: &std::collections::HashMap<u64, 
     let mut decoded: BTreeMap<u64, Instruction> = BTreeMap::new();
     let mut queue: VecDeque<u64> = VecDeque::new();
     let mut visited: BTreeSet<u64> = BTreeSet::new();
+
+    // Collect call targets as we decode — these are known function starts.
+    let mut call_targets: BTreeSet<u64> = BTreeSet::new();
+    // Track which JMP instructions are tail calls.
+    let mut tail_call_sites: BTreeSet<u64> = BTreeSet::new();
+
     queue.push_back(ip);
 
     while let Some(addr) = queue.pop_front() {
@@ -184,7 +223,12 @@ fn decode_all(bytes: &[u8], ip: u64, got_names: &std::collections::HashMap<u64, 
                 FlowControl::Return => break, // Function boundary — STOP
                 FlowControl::UnconditionalBranch => {
                     if let Some(t) = near_target(&ins) {
-                        queue.push_back(t); // Follow the jump
+                        if is_tail_call(t, ins_addr, ip, known_starts, &call_targets, bytes, ip) {
+                            // Tail call — don't follow into the other function.
+                            tail_call_sites.insert(ins_addr);
+                        } else {
+                            queue.push_back(t); // Internal jump — follow it
+                        }
                     }
                     break; // Don't fall through after unconditional jump
                 }
@@ -208,6 +252,10 @@ fn decode_all(bytes: &[u8], ip: u64, got_names: &std::collections::HashMap<u64, 
                     break;
                 }
                 FlowControl::Call | FlowControl::IndirectCall => {
+                    // Collect direct call targets as known function starts.
+                    if let Some(t) = near_target(&ins) {
+                        call_targets.insert(t);
+                    }
                     // DON'T follow call targets — they're different functions.
                     // But if it's a noreturn call, stop decoding (no fall-through).
                     if is_noreturn_call_with_got(&ins, got_names) {
@@ -219,7 +267,56 @@ fn decode_all(bytes: &[u8], ip: u64, got_names: &std::collections::HashMap<u64, 
         }
     }
 
-    decoded.into_values().collect()
+    (decoded.into_values().collect(), tail_call_sites)
+}
+
+/// Determine if a jump target represents a tail call rather than internal
+/// control flow.
+///
+/// A jump is a tail call when:
+/// 1. The target is a known function start (from symbols, .eh_frame, or prior
+///    CALL instructions) — but not the current function's own entry.
+/// 2. Heuristic: the target is far away (>4 KiB) AND begins with `endbr64`,
+///    which is a function prologue marker.
+fn is_tail_call(
+    target: u64,
+    jmp_addr: u64,
+    func_entry: u64,
+    known_starts: &BTreeSet<u64>,
+    call_targets: &BTreeSet<u64>,
+    bytes: &[u8],
+    code_base: u64,
+) -> bool {
+    // Don't treat a jump to our own entry as a tail call — that's a loop
+    // or recursion we want to keep decoding normally.
+    if target == func_entry {
+        return false;
+    }
+
+    // Check 1: target is a known function start (symbols or prior call targets).
+    if known_starts.contains(&target) || call_targets.contains(&target) {
+        return true;
+    }
+
+    // Heuristic fallback: far jump (>4 KiB) landing on an endbr64 prologue.
+    let distance = if target > jmp_addr {
+        target - jmp_addr
+    } else {
+        jmp_addr - target
+    };
+    if distance > 4096 {
+        if let Some(offset) = target.checked_sub(code_base) {
+            let off = offset as usize;
+            if off + 4 <= bytes.len() {
+                // endbr64 = f3 0f 1e fa
+                if bytes[off..off + 4] == [0xf3, 0x0f, 0x1e, 0xfa] {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
 }
 
 /// Collect the set of basic-block leader addresses.

@@ -45,8 +45,15 @@ fn real_main() -> anyhow::Result<()> {
     // For ELF with identity-mapped segments (vaddr == file_offset), this works directly.
     let code = &file_bytes[entry as usize..file_bytes.len().min(entry as usize + 0x100000)];
 
-    // 4. Decode to IR
-    let ir = retent_decode::decode_function_with_imports(code, entry, &binary.plt_map);
+    // 4. Build known function starts for tail call detection
+    let known_starts: std::collections::BTreeSet<u64> = binary.function_symbols()
+        .map(|s| s.address)
+        .chain(binary.plt_map.keys().copied())
+        .collect();
+    eprintln!("[decode]    {} known function starts", known_starts.len());
+
+    // 5. Decode to IR
+    let ir = retent_decode::decode_function_with_imports(code, entry, &binary.plt_map, &known_starts);
     eprintln!("[decode]    {} blocks, {} effects", ir.block_count(), ir.effect_count());
 
     // 5. Stack discovery
