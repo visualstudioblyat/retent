@@ -1,0 +1,7 @@
+[package]
+name = "retent-flirt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+retent-types = { path = "../types" }

@@ -251,6 +251,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "retent-flirt"
+version = "0.1.0"
+dependencies = [
+ "retent-types",
+]
+
+[[package]]
 name = "retent-ir"
 version = "0.1.0"
 dependencies = [

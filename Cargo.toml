@@ -10,6 +10,7 @@ members = [
     "crates/store",
     "crates/emit",
     "crates/cli",
+    "crates/flirt",
 ]
 
 [workspace.package]
