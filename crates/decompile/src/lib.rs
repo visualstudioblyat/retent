@@ -656,7 +656,8 @@ fn find_arg_value(ir: &FunctionIr, arg_num: u32) -> Option<u32> {
 /// Look up the inferred type of an argument from type recovery.
 fn lookup_arg_type(ctx: &PipelineCtx, slot: u32) -> CType {
     // Find the Arg effect for this slot.
-    let arg_num = slot + 1; // slot 0 is frame pointer
+    // Arg(0)=RDI=param0, Arg(1)=RSI=param1, ..., Arg(5)=R9=param5.
+    let arg_num = slot;
     if let Some(var_id) = find_arg_value(ctx.ir, arg_num) {
         if let Some(ref result) = ctx.type_result {
             if let Some(info) = result.types.get(&var_id) {

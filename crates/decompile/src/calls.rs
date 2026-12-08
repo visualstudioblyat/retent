@@ -474,10 +474,17 @@ pub fn resolve_to_const(value: ValueId, value_defs: &HashMap<ValueId, Effect>) -
 // ---------------------------------------------------------------------------
 
 /// Estimate the number of arguments a function takes by analyzing
-/// how many argument registers are read before being written.
+/// which argument register values are actually read (used as operands)
+/// in the function body.
 ///
-/// This runs on the function being analyzed (not at call sites).
-/// It scans the entry block for reads of argument registers.
+/// The decoder emits Arg effects for ALL parameter registers in the
+/// entry block.  An Arg whose result ValueId never appears as an
+/// operand of another effect is not a real parameter — the register
+/// was overwritten before use.
+///
+/// Returns the highest used Arg index + 1 (contiguous from 0).
+/// For noreturn wrappers (functions that only call noreturn targets),
+/// returns 0 — the apparent "params" are callee-save pushes.
 pub fn estimate_param_count(
     ir: &FunctionIr,
     convention: &CallingConvention,
@@ -487,27 +494,178 @@ pub fn estimate_param_count(
     }
 
     let entry = &ir.blocks[0];
-    let mut max_arg_slot = 0u32;
     let max_possible = convention.int_arg_regs.len() as u32;
 
-    // Look for Arg effects in the entry block.
-    // Each Arg(N) where N < max_possible is an argument.
+    // 1. Collect Arg effects: (arg_index, result_value_id).
+    let mut arg_values: Vec<(u32, ValueId)> = Vec::new();
     for eff in &entry.effects {
         if eff.opcode == Opcode::Arg {
             let arg_num = eff.operands[0];
-            // Arg(0)=RDI .. Arg(5)=R9 are real params. Arg(6)=RSP is not.
+            // Arg(0)=RDI .. Arg(5)=R9 are real params.
             if arg_num < max_possible {
-                max_arg_slot = max_arg_slot.max(arg_num + 1);
+                arg_values.push((arg_num, eff.result));
             }
         }
     }
 
-    max_arg_slot
+    if arg_values.is_empty() {
+        return 0;
+    }
+
+    // 2. Build a fast lookup from ValueId → arg index.
+    let arg_id_to_index: std::collections::HashMap<ValueId, u32> =
+        arg_values.iter().map(|&(idx, vid)| (vid, idx)).collect();
+
+    // 3. Scan for operands that reference Arg values.
+    //
+    //    IMPORTANT: not every opcode encodes ValueIds in its operands.
+    //    Const encodes a 64-bit literal as [low32, high32]; Arg encodes
+    //    the register slot index; Branch encodes a target.  Only opcodes
+    //    that reference other SSA values should be checked.
+    //
+    //    CROSS-BLOCK CAVEAT: the decoder initialises every block from
+    //    entry_regs, so a non-entry block can appear to reference an
+    //    Arg value even when a predecessor overwrote that register.
+    //    We handle this by: (a) always trusting entry-block references,
+    //    and (b) for non-entry blocks, only counting references to Arg
+    //    values whose register was NOT overwritten in the entry block
+    //    (i.e. the Arg value still appears in the entry block's exit_regs).
+    let mut used: [bool; 8] = [false; 8]; // max 8 int arg regs
+
+    // Determine which Arg values survive the entry block (register not overwritten).
+    let live_after_entry: std::collections::HashSet<ValueId> = entry.exit_regs.iter()
+        .filter_map(|&(_reg, vid)| {
+            if arg_id_to_index.contains_key(&vid) { Some(vid) } else { None }
+        })
+        .collect();
+
+    for (block_idx, block) in ir.blocks.iter().enumerate() {
+        let is_entry = block_idx == 0;
+        for eff in &block.effects {
+            let n_value_ops = value_operand_count(eff.opcode);
+            for i in 0..n_value_ops {
+                let op = eff.operands[i];
+                if op == 0 { continue; } // ValueId 0 is never assigned
+                if let Some(&idx) = arg_id_to_index.get(&op) {
+                    // In non-entry blocks, only count if the Arg value is
+                    // still live (register wasn't overwritten in entry block).
+                    if !is_entry && !live_after_entry.contains(&op) {
+                        continue;
+                    }
+                    if (idx as usize) < used.len() {
+                        used[idx as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Noreturn-wrapper heuristic: if every call in the function targets
+    //    a known noreturn function and the function ends with Unreachable or
+    //    has no normal return paths, the "used" args are really the callee's
+    //    args, not ours.
+    if is_noreturn_wrapper(ir) {
+        return 0;
+    }
+
+    // 5. The highest used Arg index + 1 gives the param count.
+    //    (Contiguous: if Arg 0 and Arg 2 are used, count is 3.)
+    let mut max_slot = 0u32;
+    for (idx, _vid) in &arg_values {
+        if used[*idx as usize] {
+            max_slot = max_slot.max(*idx + 1);
+        }
+    }
+
+    max_slot
+}
+
+/// Check if a function is a noreturn wrapper — it only calls known noreturn
+/// functions and never returns normally.
+fn is_noreturn_wrapper(ir: &FunctionIr) -> bool {
+    const NORETURN_TARGETS: &[&str] = &[
+        "__assert_fail", "abort", "exit", "_exit", "_Exit",
+        "__stack_chk_fail", "__fortify_fail", "__chk_fail",
+        "err", "errx", "__assert_perror_fail", "__assert",
+        "longjmp", "siglongjmp", "__longjmp_chk",
+    ];
+
+    let mut has_call = false;
+    let mut has_normal_return = false;
+
+    // Build a value → effect map for resolving call targets.
+    let mut val_map: std::collections::HashMap<ValueId, &Effect> =
+        std::collections::HashMap::new();
+    for block in &ir.blocks {
+        for eff in &block.effects {
+            val_map.insert(eff.result, eff);
+        }
+    }
+
+    for block in &ir.blocks {
+        for eff in &block.effects {
+            if eff.opcode == Opcode::Return {
+                has_normal_return = true;
+            }
+            if eff.opcode == Opcode::Call {
+                has_call = true;
+                // Resolve target — check if it's a known noreturn function.
+                // Target is operands[0]; if it's a Const, that's a direct call address.
+                // We can't resolve names here (no symbol lookup), so check if
+                // the block ends with Unreachable after the call — the decoder
+                // already marked it.
+            }
+        }
+    }
+
+    if !has_call {
+        return false;
+    }
+
+    // A noreturn wrapper: has calls, no normal Return, and every block either
+    // ends with Unreachable or branches to a block that does.
+    if has_normal_return {
+        return false;
+    }
+
+    // Check that every terminal block ends with Unreachable (not an implicit return).
+    for block in &ir.blocks {
+        if block.successors.is_empty() {
+            let has_unreachable = block.effects.iter().any(|e| e.opcode == Opcode::Unreachable);
+            let has_call = block.effects.iter().any(|e| e.opcode == Opcode::Call);
+            // A block with no successors and no unreachable/call is an implicit return.
+            if !has_unreachable && !has_call {
+                return false;
+            }
+        }
+    }
+
+    true
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// How many of the two operand slots are SSA ValueId references for a given
+/// opcode.  Opcodes that encode raw data (Const, Arg) or block targets
+/// (Branch) return 0; unary ops return 1; binary ops return 2.
+fn value_operand_count(opcode: Opcode) -> usize {
+    match opcode {
+        // Both operands are raw data, not ValueIds.
+        Opcode::Const | Opcode::Arg | Opcode::Branch
+        | Opcode::Unreachable | Opcode::Undefined => 0,
+
+        // Only operand[0] is a ValueId.
+        Opcode::Load | Opcode::CondBranch | Opcode::Call
+        | Opcode::Return
+        | Opcode::Extend | Opcode::Truncate
+        | Opcode::ZeroExtend | Opcode::SignExtend => 1,
+
+        // Both operands are ValueIds (arithmetic, compare, store, etc.).
+        _ => 2,
+    }
+}
 
 /// Extract a u64 value from a Const effect.
 fn extract_const_u64(eff: &Effect) -> u64 {
@@ -642,16 +800,42 @@ mod tests {
 
     #[test]
     fn param_count_estimation() {
+        // Realistic IR: entry has all 6 Arg effects (like the real decoder),
+        // but only Arg(0) and Arg(1) are actually used by the function body.
+        // Arg(0)=RDI (v1), Arg(1)=RSI (v2), Arg(2..5) unused.
         let ir = FunctionIr {
             entry: 0x1000,
             blocks: vec![Block {
                 id: 0,
                 address: 0x1000,
                 effects: vec![
-                    make_arg(0, 0),   // frame pointer (skipped)
-                    make_arg(1, 1),   // arg 1 (rdi)
-                    make_arg(2, 2),   // arg 2 (rsi)
-                    make_return(3),
+                    make_arg(1, 0),   // Arg(0) = RDI → v1
+                    make_arg(2, 1),   // Arg(1) = RSI → v2
+                    make_arg(3, 2),   // Arg(2) = RDX → v3 (unused)
+                    make_arg(4, 3),   // Arg(3) = RCX → v4 (unused)
+                    make_arg(5, 4),   // Arg(4) = R8  → v5 (unused)
+                    make_arg(6, 5),   // Arg(5) = R9  → v6 (unused)
+                    // Load from *(arg0 + offset): uses Arg(0) value v1
+                    Effect {
+                        reg: retent_ir::reg::NONE,
+                        opcode: Opcode::Load,
+                        width: 64,
+                        result: 10,
+                        operands: [1, 0], // operand 0 = v1 (Arg 0)
+                        origin: 0,
+                        ..Default::default()
+                    },
+                    // Load from *(arg1 + offset): uses Arg(1) value v2
+                    Effect {
+                        reg: retent_ir::reg::NONE,
+                        opcode: Opcode::Load,
+                        width: 64,
+                        result: 11,
+                        operands: [2, 0], // operand 0 = v2 (Arg 1)
+                        origin: 0,
+                        ..Default::default()
+                    },
+                    make_return(20),
                 ],
                 successors: vec![],
                 ..Default::default()
@@ -660,7 +844,37 @@ mod tests {
         };
 
         let count = estimate_param_count(&ir, &SYSV_AMD64);
-        assert_eq!(count, 3); // Arg(0)=RDI, Arg(1)=RSI, Arg(2)=RDX → 3 params
+        assert_eq!(count, 2); // Only Arg(0) and Arg(1) are used → 2 params
+    }
+
+    #[test]
+    fn param_count_no_args_used() {
+        // Noreturn wrapper: all 6 Arg effects present but none used.
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    make_arg(1, 0),
+                    make_arg(2, 1),
+                    make_arg(3, 2),
+                    make_arg(4, 3),
+                    make_arg(5, 4),
+                    make_arg(6, 5),
+                    // Set up new values (overwrite regs), don't use any Arg values
+                    make_const(10, 0x1234),
+                    make_const(11, 42),
+                    make_return(20),
+                ],
+                successors: vec![],
+                ..Default::default()
+            }],
+            jump_tables: vec![],
+        };
+
+        let count = estimate_param_count(&ir, &SYSV_AMD64);
+        assert_eq!(count, 0); // No Arg values used → 0 params
     }
 
     #[test]
