@@ -213,6 +213,7 @@ dependencies = [
  "retent-decode",
  "retent-decompile",
  "retent-emit",
+ "retent-flirt",
  "retent-ir",
  "retent-loader",
  "retent-ssa",

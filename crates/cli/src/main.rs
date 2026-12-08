@@ -19,8 +19,16 @@ fn real_main() -> anyhow::Result<()> {
     let binary_path = Path::new(&args[2]);
     let target = &args[3];
 
-    // 1. Load binary
+    // 1. Load binary + FLIRT signatures
     let binary = retent_loader::load(binary_path)?;
+    let file_bytes = std::fs::read(binary_path)?;
+
+    let mut flirt_db = retent_flirt::SignatureDb::new();
+    if let Ok(libc_bytes) = std::fs::read("/usr/lib/libc.a") {
+        let sigs = retent_flirt::generate_from_archive(&libc_bytes);
+        eprintln!("[flirt]     {} libc signatures loaded", sigs.len());
+        flirt_db.load(sigs);
+    }
 
     // 2. Find entry address
     let entry = if target.starts_with("0x") {
@@ -36,7 +44,6 @@ fn real_main() -> anyhow::Result<()> {
     let section = binary.sections.iter()
         .find(|s| entry >= s.address && entry < s.address + s.mem_size)
         .ok_or_else(|| anyhow::anyhow!("no section at 0x{:x}", entry))?;
-    let file_bytes = std::fs::read(binary_path)?;
     let section_start = section.file_offset as usize;
     let section_end = (section.file_offset + section.file_size) as usize;
     let entry_offset = (entry - section.address) as usize;
@@ -66,9 +73,29 @@ fn real_main() -> anyhow::Result<()> {
         symbols.insert(*addr, name.clone());
     }
     eprintln!("[plt]       {} import stubs mapped", binary.plt_map.len());
+
+    // Symbol lookup: try symbol table first, then FLIRT matching on function bytes.
+    let text_section = binary.sections.iter().find(|s| s.name == ".text");
     let result = retent_decompile::decompile_with_strings(
         &ir, &ssa, &config,
-        &|addr| symbols.get(&addr).cloned(),
+        &|addr| {
+            // 1. Known symbols (dynamic + PLT)
+            if let Some(name) = symbols.get(&addr) {
+                return Some(name.clone());
+            }
+            // 2. FLIRT signature matching
+            if let Some(text) = text_section {
+                if addr >= text.address && addr < text.address + text.file_size {
+                    let offset = text.file_offset as usize + (addr - text.address) as usize;
+                    if let Some(func_bytes) = file_bytes.get(offset..file_bytes.len().min(offset + 64)) {
+                        if let Some(name) = flirt_db.match_function(func_bytes) {
+                            return Some(name.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        },
         &|addr| binary.read_cstring(addr, &file_bytes),
     );
     eprintln!("[decompile] {} params, {} locals, {} blocks",

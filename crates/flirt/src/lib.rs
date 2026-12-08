@@ -148,18 +148,28 @@ impl SignatureDb {
         if bytes.len() < sig.prefix.len() {
             return false;
         }
+        // Count how many exact (non-wildcard) prefix bytes matched.
+        let mut exact_matched = 0u32;
         for (i, (&pat, &mask)) in sig.prefix.iter().zip(sig.mask.iter()).enumerate() {
-            if mask && bytes[i] != pat {
-                return false;
+            if mask {
+                if bytes[i] != pat { return false; }
+                exact_matched += 1;
             }
         }
+        // Require at least 16 exact prefix bytes to avoid false positives
+        // on common prologues (endbr64; push rbp; mov rsp,rbp = only 7 bytes).
+        if exact_matched < 16 {
+            return false;
+        }
+        // CRC check: REQUIRED if the signature has one. No CRC = no match.
         if sig.crc_len > 0 {
             let start = sig.crc_offset as usize;
             let end = start + sig.crc_len as usize;
-            if end <= bytes.len() {
-                if crc16(&bytes[start..end]) != sig.crc {
-                    return false;
-                }
+            if end > bytes.len() {
+                return false; // Can't verify CRC — reject.
+            }
+            if crc16(&bytes[start..end]) != sig.crc {
+                return false;
             }
         }
         true

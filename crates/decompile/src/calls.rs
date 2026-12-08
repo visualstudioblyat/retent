@@ -279,6 +279,7 @@ impl CallAnalyzer {
         let mut arg_candidates: Vec<(ValueId, u32)> = Vec::new();
         let mut seen_slots: std::collections::HashSet<u32> = std::collections::HashSet::new();
 
+        // Strategy 1: Use register tags for precise ordering.
         for eff in block.effects[..call_eff_idx].iter().rev() {
             if eff.opcode == Opcode::Call || eff.opcode == Opcode::Branch { break; }
             if let Some(&slot) = reg_to_slot.get(&eff.reg) {
@@ -287,6 +288,25 @@ impl CallAnalyzer {
                     arg_candidates.push((eff.result, slot));
                 }
             }
+        }
+
+        // Strategy 2: If no register-tagged args found, fall back to positional scan.
+        if arg_candidates.is_empty() {
+            let max_args = self.convention.int_arg_regs.len() as u32;
+            for eff in block.effects[..call_eff_idx].iter().rev() {
+                match eff.opcode {
+                    Opcode::Branch | Opcode::CondBranch | Opcode::Return | Opcode::Call => break,
+                    Opcode::Const | Opcode::Arg | Opcode::Load | Opcode::Add
+                    | Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor
+                    | Opcode::Extend | Opcode::ZeroExtend | Opcode::SignExtend => {
+                        if (arg_candidates.len() as u32) < max_args {
+                            arg_candidates.push((eff.result, arg_candidates.len() as u32));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            arg_candidates.reverse();
         }
 
         // Sort by slot to get correct argument order.

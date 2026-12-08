@@ -16,4 +16,5 @@ retent-decompile = { path = "../decompile" }
 retent-loader = { path = "../loader" }
 retent-store = { path = "../store" }
 retent-emit = { path = "../emit" }
+retent-flirt = { path = "../flirt" }
 anyhow.workspace = true
