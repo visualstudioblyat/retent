@@ -45,13 +45,15 @@ impl TypeInfo {
         }
     }
 
-    /// Try to refine this type. Returns true if the type changed.
-    /// A refinement only succeeds if the new confidence is >= current
-    /// and the type is different.
+    /// Try to refine this type via a lattice meet operation.
+    ///
+    /// Returns true if the type changed. Refinement rules:
+    /// - Higher confidence always wins over lower.
+    /// - `Unknown(N)` refines to any concrete N-bit type.
+    /// - `Ptr(Void)` refines to `Ptr(T)` for any concrete T (void* is top of pointer lattice).
+    /// - Unsigned → signed is a valid refinement at equal confidence (signedness is more info).
+    /// - Otherwise, same-confidence won't overwrite an existing concrete type.
     pub fn refine(&mut self, new_ty: CType, confidence: TypeConfidence) -> bool {
-        if confidence < self.confidence {
-            return false;
-        }
         if self.ty == new_ty {
             return false;
         }
@@ -59,10 +61,39 @@ impl TypeInfo {
         if matches!(new_ty, CType::Unknown(_)) && !matches!(self.ty, CType::Unknown(_)) {
             return false;
         }
-        self.ty = new_ty;
-        self.confidence = confidence;
-        self.refined = true;
-        true
+
+        if confidence > self.confidence {
+            // Higher confidence always wins.
+            self.ty = new_ty;
+            self.confidence = confidence;
+            self.refined = true;
+            return true;
+        }
+
+        if confidence < self.confidence {
+            return false;
+        }
+
+        // Equal confidence: apply lattice meet rules.
+        let accepted = match (&self.ty, &new_ty) {
+            // Unknown → anything concrete is a refinement.
+            (CType::Unknown(_), _) => true,
+            // Ptr(Void) → Ptr(concrete) is a refinement (void* is the top of Ptr).
+            (CType::Ptr(inner), CType::Ptr(new_inner))
+                if **inner == CType::Void && **new_inner != CType::Void => true,
+            // Unsigned → signed of the same width is a refinement (signedness is more info).
+            (CType::U8, CType::I8) | (CType::U16, CType::I16)
+            | (CType::U32, CType::I32) | (CType::U64, CType::I64) => true,
+            _ => false,
+        };
+
+        if accepted {
+            self.ty = new_ty;
+            self.refined = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -1214,6 +1245,37 @@ impl TypeRecovery {
                     }
                 }
             }
+            // Forward propagation through sign-extend: signed source → signed result.
+            Opcode::SignExtend if usage.operand_pos == 0 => {
+                if is_signed(ty) || !matches!(ty, CType::Unknown(_)) {
+                    let target_ty = CType::signed_from_width(eff.width);
+                    if self.refine_value(eff.result, target_ty, TypeConfidence::Heuristic) {
+                        self.enqueue_uses(eff.result);
+                    }
+                }
+            }
+            // Forward propagation through zero-extend.
+            Opcode::ZeroExtend if usage.operand_pos == 0 => {
+                let target_ty = CType::from_width(eff.width);
+                if self.refine_value(eff.result, target_ty, TypeConfidence::Heuristic) {
+                    self.enqueue_uses(eff.result);
+                }
+            }
+            // Forward propagation through truncate.
+            Opcode::Truncate if usage.operand_pos == 0 => {
+                // If source is signed, truncated result is signed at smaller width.
+                if is_signed(ty) {
+                    let target_ty = CType::signed_from_width(eff.width);
+                    if self.refine_value(eff.result, target_ty, TypeConfidence::Heuristic) {
+                        self.enqueue_uses(eff.result);
+                    }
+                } else if !matches!(ty, CType::Unknown(_)) && !ty.is_pointer() {
+                    let target_ty = CType::from_width(eff.width);
+                    if self.refine_value(eff.result, target_ty, TypeConfidence::Heuristic) {
+                        self.enqueue_uses(eff.result);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1243,8 +1305,31 @@ impl TypeRecovery {
                 }
             }
             Opcode::Extend | Opcode::SignExtend | Opcode::ZeroExtend => {
+                // Backward: if result is signed, source is signed at narrower width.
                 if is_signed(ty) {
                     self.try_refine_signed(eff.operands[0]);
+                }
+            }
+            Opcode::Truncate => {
+                // Backward: if truncated result is signed, source is signed.
+                if is_signed(ty) {
+                    self.try_refine_signed(eff.operands[0]);
+                }
+            }
+            Opcode::Add | Opcode::Sub => {
+                // Backward: if result is a pointer, one operand should be a pointer.
+                // This handles ptr = ptr_base + offset.
+                if ty.is_pointer() {
+                    // Try to refine whichever operand is not yet a pointer.
+                    let op0_is_ptr = self.types.get(&eff.operands[0]).is_some_and(|i| i.ty.is_pointer());
+                    let op1_is_ptr = self.types.get(&eff.operands[1]).is_some_and(|i| i.ty.is_pointer());
+                    if !op0_is_ptr && !op1_is_ptr {
+                        // Neither operand is known to be a pointer; try op0.
+                        if self.refine_value(eff.operands[0], ty.clone(), TypeConfidence::Usage) {
+                            self.enqueue_uses(eff.operands[0]);
+                            self.enqueue(eff.operands[0]);
+                        }
+                    }
                 }
             }
             _ => {}
