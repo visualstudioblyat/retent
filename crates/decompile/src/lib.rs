@@ -212,6 +212,19 @@ fn ensure_all_vars_declared(func: &mut retent_emit::SsaFunction) {
         }
     }
 
+    // Final dedup pass — catches duplicates created by any earlier stage.
+    {
+        let mut seen_ids: HashSet<u32> = HashSet::new();
+        let mut seen_names: HashSet<String> = HashSet::new();
+        func.locals.retain(|l| {
+            if !seen_ids.insert(l.id) { return false; }
+            if let Some(ref name) = l.name {
+                if !seen_names.insert(name.clone()) { return false; }
+            }
+            true
+        });
+    }
+
     // --- Fix B: Remove gotos to undefined labels ---
     let valid_block_ids: HashSet<u32> = func.blocks.iter().map(|b| b.id).collect();
     for block in &mut func.blocks {
@@ -481,6 +494,14 @@ fn build_function(
     // Build struct definitions.
     let structs = Vec::new(); // Struct recovery is a later pass.
 
+    // Convert jump tables from IR to switch tables for the emitter.
+    let switch_tables: Vec<retent_emit::SwitchTable> = ctx.ir.jump_tables.iter()
+        .map(|jt| retent_emit::SwitchTable {
+            dispatch_block: jt.dispatch_block,
+            targets: jt.targets.clone(),
+        })
+        .collect();
+
     let inner = SsaFunction {
         name,
         entry: ctx.ir.entry,
@@ -489,6 +510,7 @@ fn build_function(
         locals,
         blocks,
         structs,
+        switch_tables,
     };
 
     DecompiledFunction {

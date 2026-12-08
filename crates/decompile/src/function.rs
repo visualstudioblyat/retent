@@ -192,6 +192,7 @@ mod tests {
                 terminator: Terminator::Return,
             }],
             structs: vec![],
+            switch_tables: vec![],
         };
         let func = DecompiledFunction::new(inner);
         assert_eq!(func.inner.name, "empty");

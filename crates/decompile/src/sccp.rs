@@ -865,6 +865,7 @@ mod tests {
             locals: vec![],
             blocks,
             structs: vec![],
+            switch_tables: vec![],
         }
     }
 

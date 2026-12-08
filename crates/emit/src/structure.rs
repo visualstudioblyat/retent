@@ -138,6 +138,15 @@ struct StructureCtx<'a> {
     visited: HashSet<BlockId>,
     /// Current loop header stack (for break/continue detection).
     loop_stack: Vec<BlockId>,
+    /// Map from dispatch block ID to switch table info.
+    switch_dispatch: HashMap<BlockId, SwitchInfo>,
+}
+
+/// Pre-computed switch table info for the structurer.
+#[derive(Clone)]
+struct SwitchInfo {
+    /// Target block IDs in table order (index = case value).
+    targets: Vec<BlockId>,
 }
 
 const NO_POS: u32 = u32::MAX;
@@ -145,6 +154,12 @@ const NO_POS: u32 = u32::MAX;
 impl<'a> StructureCtx<'a> {
     fn new(func: &'a SsaFunction) -> Self {
         let n = func.blocks.len();
+        let mut switch_dispatch = HashMap::new();
+        for st in &func.switch_tables {
+            switch_dispatch.insert(st.dispatch_block, SwitchInfo {
+                targets: st.targets.clone(),
+            });
+        }
         Self {
             func,
             preds: vec![Vec::new(); n],
@@ -156,6 +171,7 @@ impl<'a> StructureCtx<'a> {
             needs_label: HashSet::new(),
             visited: HashSet::new(),
             loop_stack: Vec::new(),
+            switch_dispatch,
         }
     }
 
@@ -366,6 +382,18 @@ impl<'a> StructureCtx<'a> {
                 }
             }
 
+            // Check if this block leads to a switch/case dispatch.
+            {
+                let block = &self.func.blocks[block_id as usize];
+                if let Some(switch_region) = self.try_structure_switch(block_id, block) {
+                    self.visited.insert(block_id);
+                    regions.push(Region::Block(block_id));
+                    regions.push(switch_region);
+                    i += 1;
+                    continue;
+                }
+            }
+
             // Check if this block has a conditional branch -> if/else.
             let block = &self.func.blocks[block_id as usize];
             if let Terminator::CondBranch {
@@ -559,6 +587,156 @@ impl<'a> StructureCtx<'a> {
         }
     }
 
+    /// Try to structure a switch/case from a jump table dispatch.
+    ///
+    /// Pattern: the current block has a CondBranch where one arm is the
+    /// default case and the other leads to the dispatch block.  Or the
+    /// current block IS the dispatch block (direct indirect jmp).
+    fn try_structure_switch(&mut self, block_id: BlockId, block: &SsaBlock) -> Option<Region> {
+        // Case 1: this block IS the dispatch block.
+        if let Some(info) = self.switch_dispatch.get(&block_id).cloned() {
+            return self.build_switch_region(block_id, &info, None);
+        }
+
+        // Case 2: this block's CondBranch leads to a dispatch block.
+        if let Terminator::CondBranch { condition, true_block, false_block } = &block.terminator {
+            // The dispatch block is typically the false_block (the "in bounds" path).
+            // The true_block is typically the default (the "out of bounds" path).
+            if let Some(info) = self.switch_dispatch.get(false_block).cloned() {
+                return self.build_switch_from_bounds_check(
+                    block_id, condition, *true_block, *false_block, &info,
+                );
+            }
+            // Or inverted: dispatch is true_block, default is false_block.
+            if let Some(info) = self.switch_dispatch.get(true_block).cloned() {
+                return self.build_switch_from_bounds_check(
+                    block_id, &negate_expr(condition), *false_block, *true_block, &info,
+                );
+            }
+        }
+
+        None
+    }
+
+    /// Build a switch region from a bounds check + dispatch pattern.
+    fn build_switch_from_bounds_check(
+        &mut self,
+        _bounds_block: BlockId,
+        condition: &Expr,
+        default_block: BlockId,
+        dispatch_block: BlockId,
+        info: &SwitchInfo,
+    ) -> Option<Region> {
+        // Extract the switch index from the condition expression.
+        // The condition is the bounds check: typically CmpLtU(bound, index)
+        // meaning "bound < index" (unsigned), i.e., index > bound.
+        // true_block = default (out of bounds), false_block = dispatch.
+        // So the index is the RHS of the comparison.
+        //
+        // Other patterns:
+        // - CmpLeU(index, bound): index <= bound, true = dispatch, false = default
+        //   → when this branch is inverted the index is the LHS
+        let index_expr = match condition {
+            Expr::BinOp { op, lhs, rhs } => {
+                match op {
+                    // CmpLtU(bound, index) means bound < index, so index is RHS.
+                    crate::expr::BinOp::CmpLtU | crate::expr::BinOp::CmpLtS => {
+                        (**rhs).clone()
+                    }
+                    // CmpLeU(index, bound) means index <= bound, so index is LHS.
+                    crate::expr::BinOp::CmpLeU | crate::expr::BinOp::CmpLeS => {
+                        (**lhs).clone()
+                    }
+                    // CmpGtU(index, bound) means index > bound, so index is LHS.
+                    crate::expr::BinOp::CmpGtU | crate::expr::BinOp::CmpGtS => {
+                        (**lhs).clone()
+                    }
+                    // CmpGeU(bound, index) means bound >= index, so index is RHS.
+                    crate::expr::BinOp::CmpGeU | crate::expr::BinOp::CmpGeS => {
+                        (**rhs).clone()
+                    }
+                    // Other comparisons: take LHS as a guess.
+                    _ => (**lhs).clone(),
+                }
+            }
+            Expr::UnOp { operand, .. } => {
+                // Negated: !(...) — unwrap and try again.
+                match operand.as_ref() {
+                    Expr::BinOp { op, lhs, rhs } => {
+                        match op {
+                            crate::expr::BinOp::CmpLtU | crate::expr::BinOp::CmpLtS => (**rhs).clone(),
+                            crate::expr::BinOp::CmpLeU | crate::expr::BinOp::CmpLeS => (**lhs).clone(),
+                            _ => (**lhs).clone(),
+                        }
+                    }
+                    _ => Expr::Raw("/* switch index */".to_string()),
+                }
+            }
+            _ => Expr::Raw("/* switch index */".to_string()),
+        };
+
+        self.build_switch_region(dispatch_block, info, Some((index_expr, default_block)))
+    }
+
+    /// Build a Switch region from jump table info.
+    fn build_switch_region(
+        &mut self,
+        dispatch_block: BlockId,
+        info: &SwitchInfo,
+        index_and_default: Option<(Expr, BlockId)>,
+    ) -> Option<Region> {
+        let (index_expr, default_block) = match index_and_default {
+            Some((expr, def)) => (expr, Some(def)),
+            None => (Expr::Raw("/* switch index */".to_string()), None),
+        };
+
+        // Mark dispatch block as visited.
+        self.visited.insert(dispatch_block);
+
+        // Group consecutive case values that go to the same target block.
+        let mut case_groups: Vec<(Vec<u64>, BlockId)> = Vec::new();
+        for (case_val, &target) in info.targets.iter().enumerate() {
+            if let Some(last) = case_groups.last_mut() {
+                if last.1 == target {
+                    last.0.push(case_val as u64);
+                    continue;
+                }
+            }
+            case_groups.push((vec![case_val as u64], target));
+        }
+
+        // Build case bodies. Each case structures just the target block.
+        let mut cases: Vec<(Vec<u64>, Vec<Region>)> = Vec::new();
+        for (values, target) in &case_groups {
+            if default_block == Some(*target) {
+                continue; // Skip the default case — it's handled separately.
+            }
+            if !self.visited.contains(target) {
+                self.visited.insert(*target);
+                let body = vec![Region::Block(*target)];
+                cases.push((values.clone(), body));
+            }
+        }
+
+        // Build default body.
+        let default_body = if let Some(def) = default_block {
+            if !self.visited.contains(&def) {
+                self.visited.insert(def);
+                vec![Region::Block(def)]
+            } else {
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+
+        Some(Region::Switch {
+            index: index_expr,
+            cases,
+            default: default_body,
+        })
+    }
+
     fn try_structure_if_else(
         &mut self,
         block_id: BlockId,
@@ -673,6 +851,10 @@ fn count_gotos(regions: &[Region]) -> usize {
             }
             Region::WhileLoop { body, .. } => count += count_gotos(body),
             Region::DoWhile { body, .. } => count += count_gotos(body),
+            Region::Switch { cases, default, .. } => {
+                for (_, body) in cases { count += count_gotos(body); }
+                count += count_gotos(default);
+            }
             _ => {}
         }
     }
@@ -952,6 +1134,15 @@ fn pass_remove_orphaned_labels(regions: Vec<Region>) -> Vec<Region> {
             })
         }
         Region::Seq(inner) => Some(Region::Seq(pass_remove_orphaned_labels(inner))),
+        Region::Switch { index, cases, default } => {
+            Some(Region::Switch {
+                index,
+                cases: cases.into_iter()
+                    .map(|(vals, body)| (vals, pass_remove_orphaned_labels(body)))
+                    .collect(),
+                default: pass_remove_orphaned_labels(default),
+            })
+        }
         other => Some(other),
     }).collect()
 }
@@ -968,6 +1159,10 @@ fn collect_all_goto_targets(regions: &[Region], targets: &mut HashSet<BlockId>) 
             }
             Region::WhileLoop { body, .. } | Region::DoWhile { body, .. } => {
                 collect_all_goto_targets(body, targets);
+            }
+            Region::Switch { cases, default, .. } => {
+                for (_, body) in cases { collect_all_goto_targets(body, targets); }
+                collect_all_goto_targets(default, targets);
             }
             _ => {}
         }
@@ -1008,6 +1203,15 @@ fn pass_recurse_reduce(regions: Vec<Region>) -> Vec<Region> {
             Region::Seq(inner) => {
                 result.push(Region::Seq(reduce_gotos(inner.clone())));
             }
+            Region::Switch { index, cases, default } => {
+                result.push(Region::Switch {
+                    index: index.clone(),
+                    cases: cases.iter()
+                        .map(|(vals, body)| (vals.clone(), reduce_gotos(body.clone())))
+                        .collect(),
+                    default: reduce_gotos(default.clone()),
+                });
+            }
             other => {
                 result.push(other.clone());
             }
@@ -1044,6 +1248,16 @@ fn collect_labels_in_region(region: &Region, labels: &mut HashSet<BlockId>) {
         }
         Region::WhileLoop { body, .. } | Region::DoWhile { body, .. } => {
             for r in body {
+                collect_labels_in_region(r, labels);
+            }
+        }
+        Region::Switch { cases, default, .. } => {
+            for (_, body) in cases {
+                for r in body {
+                    collect_labels_in_region(r, labels);
+                }
+            }
+            for r in default {
                 collect_labels_in_region(r, labels);
             }
         }
@@ -1109,6 +1323,15 @@ fn pass_recurse_reduce_with_context(regions: Vec<Region>, inherited_labels: &Has
             }
             Region::Seq(inner) => {
                 result.push(Region::Seq(reduce_gotos(inner.clone())));
+            }
+            Region::Switch { index, cases, default } => {
+                result.push(Region::Switch {
+                    index: index.clone(),
+                    cases: cases.iter()
+                        .map(|(vals, body)| (vals.clone(), reduce_gotos(body.clone())))
+                        .collect(),
+                    default: reduce_gotos(default.clone()),
+                });
             }
             other => {
                 result.push(other.clone());
@@ -1185,6 +1408,12 @@ fn contains_goto_to(regions: &[Region], target: BlockId) -> bool {
                 if contains_goto_to(body, target) {
                     return true;
                 }
+            }
+            Region::Switch { cases, default, .. } => {
+                for (_, body) in cases {
+                    if contains_goto_to(body, target) { return true; }
+                }
+                if contains_goto_to(default, target) { return true; }
             }
             _ => {}
         }

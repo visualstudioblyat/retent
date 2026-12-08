@@ -325,7 +325,7 @@ impl<'a> EmitCtx<'a> {
         // The structurer uses iterative DFS and iterative goto reduction.
         // Fall back to flat blocks only for very large functions where
         // structuring time would dominate.
-        if self.func.blocks.len() > 200 {
+        if self.func.blocks.len() > 270 {
             self.emit_flat_blocks();
         } else {
             let regions = structure_cfg(self.func);
@@ -428,6 +428,13 @@ impl<'a> EmitCtx<'a> {
             } => {
                 self.emit_do_while(body, condition);
             }
+            Region::Switch {
+                index,
+                cases,
+                default,
+            } => {
+                self.emit_switch(index, cases, default);
+            }
             Region::Goto(block_id) => {
                 self.line(&format!("goto L{};", block_id));
             }
@@ -498,6 +505,30 @@ impl<'a> EmitCtx<'a> {
         self.emit_regions(body);
         self.indent -= 1;
         self.line(&format!("}} while ({});", self.fmt_expr(condition)));
+    }
+
+    fn emit_switch(&mut self, index: &Expr, cases: &[(Vec<u64>, Vec<Region>)], default: &[Region]) {
+        self.line(&format!("switch ({}) {{", self.fmt_expr(index)));
+        for (values, body) in cases {
+            for val in values {
+                self.indent += 1;
+                self.line(&format!("case {}:", val));
+                self.indent -= 1;
+            }
+            self.indent += 2;
+            self.emit_regions(body);
+            self.line("break;");
+            self.indent -= 2;
+        }
+        if !default.is_empty() {
+            self.indent += 1;
+            self.line("default:");
+            self.indent += 1;
+            self.emit_regions(default);
+            self.line("break;");
+            self.indent -= 2;
+        }
+        self.line("}");
     }
 
     /// Emit the statements of a single basic block (without its terminator,
@@ -727,6 +758,7 @@ mod tests {
                 terminator: Terminator::Return,
             }],
             structs: vec![],
+            switch_tables: vec![],
         }
     }
 
@@ -763,6 +795,7 @@ mod tests {
                 terminator: Terminator::Return,
             }],
             structs: vec![],
+            switch_tables: vec![],
         };
         let text = emit_c(&func);
         assert!(
@@ -817,6 +850,7 @@ mod tests {
                 terminator: Terminator::Return,
             }],
             structs: vec![],
+            switch_tables: vec![],
         };
         let text = emit_c(&func);
         // Stack slot at offset -8 should be local_8, not rbp-8 or stack_fff8.
@@ -865,6 +899,7 @@ mod tests {
                     },
                 ],
             }],
+            switch_tables: vec![],
         };
         let text = emit_c(&func);
         let struct_pos = text.find("struct Point {").unwrap();
@@ -914,6 +949,7 @@ mod tests {
                 },
             ],
             structs: vec![],
+            switch_tables: vec![],
         };
         let text = emit_c(&func);
         assert!(text.contains("if ("), "got: {}", text);

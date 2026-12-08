@@ -34,7 +34,53 @@ pub fn condense_with_strings_and_frame(
     suppress_prologue_epilogue(func);
     eliminate_dead_stmts(func);
     fold_single_use(func);
+    dedup_comments(func);
+    suppress_trivial_stmts(func);
     remove_dead_locals(func);
+}
+
+/// Remove duplicate comments across the entire function.
+fn dedup_comments(func: &mut SsaFunction) {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for block in &mut func.blocks {
+        block.stmts.retain(|stmt| {
+            if let Statement::Comment(text) = stmt {
+                if !seen.insert(text.clone()) {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+}
+
+/// Remove trivial statements: `rsp = rsp - 0`, `x = x`, etc.
+fn suppress_trivial_stmts(func: &mut SsaFunction) {
+    for block in &mut func.blocks {
+        block.stmts.retain(|stmt| {
+            match stmt {
+                Statement::Assign { dst, expr: Expr::BinOp { op: BinOp::Sub, lhs, rhs } } => {
+                    // x = x - 0 → trivial
+                    if let (Expr::Var(l), Expr::Const(0, _)) = (lhs.as_ref(), rhs.as_ref()) {
+                        if *l == *dst { return false; }
+                    }
+                    true
+                }
+                Statement::Assign { dst, expr: Expr::BinOp { op: BinOp::Add, lhs, rhs } } => {
+                    // x = x + 0 → trivial
+                    if let (Expr::Var(l), Expr::Const(0, _)) = (lhs.as_ref(), rhs.as_ref()) {
+                        if *l == *dst { return false; }
+                    }
+                    true
+                }
+                Statement::Assign { dst, expr: Expr::Var(src) } => {
+                    // x = x → trivial
+                    *dst != *src
+                }
+                _ => true,
+            }
+        });
+    }
 }
 
 /// Resolve frame offsets using IR-detected frame info.

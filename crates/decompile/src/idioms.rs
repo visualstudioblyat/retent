@@ -694,6 +694,7 @@ mod tests {
                 terminator: Terminator::Return,
             }],
             structs: vec![],
+            switch_tables: vec![],
         }
     }
 

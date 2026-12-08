@@ -90,6 +90,15 @@ impl CType {
 // Function-level structures
 // ---------------------------------------------------------------------------
 
+/// Info about a switch table for the emitter.
+#[derive(Debug, Clone)]
+pub struct SwitchTable {
+    /// Block ID of the dispatch block (the one with the indirect branch).
+    pub dispatch_block: BlockId,
+    /// Target block IDs in table order (index = case value).
+    pub targets: Vec<BlockId>,
+}
+
 /// A decompiled function ready for C emission.
 ///
 /// This is the emitter's input contract. The decompilation pipeline
@@ -111,6 +120,8 @@ pub struct SsaFunction {
     pub blocks: Vec<SsaBlock>,
     /// Struct definitions referenced by this function.
     pub structs: Vec<StructDef>,
+    /// Recovered switch/jump tables for switch/case emission.
+    pub switch_tables: Vec<SwitchTable>,
 }
 
 /// A function parameter.
