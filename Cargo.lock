@@ -211,6 +211,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "retent-decode",
+ "retent-decompile",
  "retent-emit",
  "retent-ir",
  "retent-loader",
