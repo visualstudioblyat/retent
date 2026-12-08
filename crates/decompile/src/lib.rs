@@ -514,7 +514,46 @@ fn build_block_statements(
         }
     }
 
+    fold_constants(&mut stmts);
     stmts
+}
+
+/// Peephole constant folding on statements.
+/// Rewrites patterns like `x ^ x → 0`, `x - x → 0`, `x & x → x`, `x == x → 1`.
+fn fold_constants(stmts: &mut Vec<Statement>) {
+    for stmt in stmts.iter_mut() {
+        if let Statement::Assign { dst, expr } = stmt {
+            *expr = fold_expr(expr.clone());
+        }
+    }
+    // Remove assignments that became dead (assign to self, or identity like v = v).
+}
+
+fn fold_expr(expr: Expr) -> Expr {
+    match &expr {
+        Expr::BinOp { op, lhs, rhs } if **lhs == **rhs => {
+            match op {
+                BinOp::Xor | BinOp::Sub => Expr::Const(0, 64),
+                BinOp::And | BinOp::Or => *lhs.clone(),
+                BinOp::CmpEq | BinOp::CmpLeU | BinOp::CmpLeS => Expr::Const(1, 8),
+                BinOp::CmpNe | BinOp::CmpLtU | BinOp::CmpLtS => Expr::Const(0, 8),
+                _ => expr,
+            }
+        }
+        Expr::BinOp { op, lhs, rhs } if matches!(**rhs, Expr::Const(0, _)) => {
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => *lhs.clone(),
+                _ => expr,
+            }
+        }
+        Expr::BinOp { op, lhs, rhs } if matches!(**lhs, Expr::Const(0, _)) => {
+            match op {
+                BinOp::Add | BinOp::Or | BinOp::Xor => *rhs.clone(),
+                _ => expr,
+            }
+        }
+        _ => expr,
+    }
 }
 
 /// Build the terminator for a block.

@@ -13,7 +13,7 @@ use crate::types::CType;
 // ---------------------------------------------------------------------------
 
 /// An expression in the decompiled output.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// A variable reference (resolved to a name during emission).
     Var(VarId),
