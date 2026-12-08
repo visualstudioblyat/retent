@@ -163,6 +163,7 @@ impl<'a> EmitCtx<'a> {
             "opendir", "closedir", "readdir",
             "signal", "raise", "sigaction", "sigprocmask",
             "time", "localtime", "localtime_r", "strftime", "mktime",
+            "ioctl", "fcntl",
         ].into_iter().collect();
 
         // Known void functions — emit with void return type.

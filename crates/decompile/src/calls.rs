@@ -447,6 +447,14 @@ pub fn call_site_to_expr_resolved(
         })
         .collect();
 
+    // Pad with placeholder args if known signature requires more than we found.
+    let mut args = args;
+    if let Some(expected) = known_arg_count {
+        while args.len() < expected {
+            args.push(Expr::Const(0, 64));
+        }
+    }
+
     (target, args)
 }
 
