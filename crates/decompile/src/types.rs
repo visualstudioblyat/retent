@@ -1650,6 +1650,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1676,6 +1677,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let recovery = TypeRecovery::new(&ir, &config);
@@ -1696,6 +1698,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1720,6 +1723,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1746,6 +1750,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1876,6 +1881,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1905,6 +1911,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1931,6 +1938,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1964,6 +1972,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -1992,6 +2001,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);
@@ -2045,6 +2055,7 @@ mod tests {
                 successors: vec![],
                 ..Default::default()
             }],
+            jump_tables: vec![],
         };
         let config = TypeRecoveryConfig::default();
         let mut recovery = TypeRecovery::new(&ir, &config);

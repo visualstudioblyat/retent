@@ -108,6 +108,11 @@ pub fn decode_function_with_imports(
     global_next_val += 1;
     entry_regs.insert(Register::RSP, rsp_val);
 
+    // Build a map from jmp_addr -> raw jump table for successor and JumpTable building.
+    let jmp_to_jt: BTreeMap<u64, &RawJumpTable> = raw_jump_tables.iter()
+        .map(|jt| (jt.jmp_addr, jt))
+        .collect();
+
     for (bi, &leader) in leader_addrs.iter().enumerate() {
         let Some(&start) = addr_to_idx.get(&leader) else {
             continue;
@@ -134,6 +139,17 @@ pub fn decode_function_with_imports(
         let is_tail = tail_call_sites.contains(&last.ip());
         let successors = if is_tail {
             vec![] // Tail call — no successors within this function
+        } else if let Some(jt) = jmp_to_jt.get(&last.ip()) {
+            // Jump table dispatch: successors are all unique targets from the table.
+            let mut succ = Vec::new();
+            for &target_addr in &jt.targets {
+                if let Some(&bid) = leader_to_block.get(&target_addr) {
+                    if !succ.contains(&bid) {
+                        succ.push(bid);
+                    }
+                }
+            }
+            succ
         } else {
             block_successors(last, &leader_to_block)
         };
@@ -174,10 +190,45 @@ pub fn decode_function_with_imports(
         });
     }
 
+    // Build JumpTable structs, mapping addresses to block IDs.
+    let mut jump_tables = Vec::new();
+    for jt in &raw_jump_tables {
+        // Find the dispatch block: the block containing the jmp instruction.
+        let dispatch_block = blocks.iter()
+            .find(|b| {
+                // The jmp instruction is the last instruction in the dispatch block.
+                // The block's address range should contain the jmp_addr.
+                let block_addr = b.address;
+                // Check if this block's address range covers the jmp_addr.
+                if let Some(next_block) = blocks.iter().find(|nb| nb.id == b.id + 1) {
+                    block_addr <= jt.jmp_addr && jt.jmp_addr < next_block.address
+                } else {
+                    block_addr <= jt.jmp_addr
+                }
+            })
+            .map(|b| b.id);
+
+        if let Some(dispatch_id) = dispatch_block {
+            // Map target addresses to block IDs, preserving order (index = case value).
+            let target_blocks: Vec<BlockId> = jt.targets.iter()
+                .filter_map(|&addr| leader_to_block.get(&addr).copied())
+                .collect();
+
+            // The index variable: for now, use 0 as placeholder.
+            // The structurer will identify it from the CMP preceding the dispatch.
+            jump_tables.push(retent_ir::JumpTable {
+                dispatch_block: dispatch_id,
+                index_var: 0,
+                targets: target_blocks,
+                table_address: jt.table_address,
+            });
+        }
+    }
+
     FunctionIr {
         entry: base_address,
         blocks,
-        jump_tables: vec![],
+        jump_tables,
     }
 }
 

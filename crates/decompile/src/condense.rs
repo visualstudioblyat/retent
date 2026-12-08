@@ -595,28 +595,22 @@ fn detect_varargs(func: &mut SsaFunction) {
         return; // Not a varargs function.
     }
 
-    // It's varargs. Remove all the va_start setup stores and replace with a comment.
-    // Remove: gp_offset store, fp_offset store, overflow_arg_area store,
-    //         reg_save_area store, the first 3 register saves (rcx, r8, r9),
-    //         and the SSE save block.
+    // It's varargs. Suppress ALL stores before the first real call — they're va_start setup.
+    // This includes: register saves (rcx/r8/r9 → stack), gp_offset, fp_offset,
+    // overflow_arg_area, reg_save_area, and SSE saves.
     for block in &mut func.blocks {
         let mut keep = Vec::new();
         let mut removed_count = 0;
+        let mut past_first_call = false;
         for stmt in std::mem::take(&mut block.stmts) {
+            if past_first_call {
+                keep.push(stmt);
+                continue;
+            }
             let suppress = match &stmt {
-                // Remove stores of 24 and 48 (gp_offset, fp_offset).
-                Statement::Store { value: Expr::Const(24, _), width: 32, .. } => true,
-                Statement::Store { value: Expr::Const(48, _), width: 32, .. } => true,
-                // Remove stores of rsp + 8 (overflow_arg_area) — value contains Add(rsp, 8).
-                Statement::Store { value, width: 64, .. } => {
-                    if let Expr::BinOp { op: BinOp::Add, rhs, .. } = value {
-                        matches!(rhs.as_ref(), Expr::Const(8, _))
-                    } else {
-                        false
-                    }
-                }
-                // Remove opaque comments (SSE saves).
-                Statement::Comment(s) if s.contains("opaque") => true,
+                Statement::Store { .. } => true,
+                Statement::Comment(s) if s.contains("opaque") || s.contains("va_start") => true,
+                Statement::Call { .. } => { past_first_call = true; false }
                 _ => false,
             };
             if suppress {

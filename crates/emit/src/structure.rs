@@ -54,6 +54,13 @@ pub enum Region {
         condition: Expr,
     },
 
+    /// `switch (index) { case 0: ... case 1: ... }`
+    Switch {
+        index: Expr,
+        cases: Vec<(Vec<u64>, Vec<Region>)>,
+        default: Vec<Region>,
+    },
+
     /// A goto to a labeled block (fallback).
     Goto(BlockId),
 
