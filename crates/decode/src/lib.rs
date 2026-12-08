@@ -1,416 +1,858 @@
-//! x86-64 instruction decoding and IR lifting for retent.
+//! x86-64 instruction decoder and IR lifter for retent.
 //!
-//! Uses iced-x86 for decoding, then lifts each instruction into
-//! retent's architecture-neutral IR. Table-driven for common opcodes,
-//! Opaque for unimplemented ones.
+//! Uses `iced-x86` for decoding.  Lifts the most common instruction
+//! categories -- the ones that cover ~80 % of a typical binary -- to
+//! retent IR effects.  Everything else emits [`Opcode::Opaque`].
+//!
+//! # Supported instructions
+//!
+//! | Category   | Instructions                                      |
+//! |------------|---------------------------------------------------|
+//! | Data move  | MOV, MOVZX, MOVSX/MOVSXD, LEA, PUSH, POP         |
+//! | Arithmetic | ADD, SUB, AND, OR, XOR, SHL, SHR, SAR             |
+//! | Compare    | CMP, TEST                                         |
+//! | Control    | JMP, Jcc (all conditions), CALL, RET               |
+//! | Misc       | NOP, ENDBR32, ENDBR64                             |
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
+
+use iced_x86::{
+    Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register,
+};
 use retent_ir::{Block, Effect, FunctionIr, Opcode};
 use retent_types::{BlockId, ValueId};
 
-/// Decode and lift a function starting at `entry` from `code` bytes
-/// loaded at `base_address`.
-pub fn decode_function(code: &[u8], base_address: u64, entry: u64) -> FunctionIr {
-    let mut builder = FunctionBuilder::new(code, base_address, entry);
-    builder.build();
-    builder.finish()
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Decode x86-64 instructions from `bytes` (loaded at `base_address`) and
+/// lift them into a [`FunctionIr`].
+///
+/// The decoder splits the byte stream into basic blocks by following
+/// control flow, then emits IR effects for each block.
+pub fn decode_function(bytes: &[u8], base_address: u64) -> FunctionIr {
+    let instructions = decode_all(bytes, base_address);
+    if instructions.is_empty() {
+        return FunctionIr {
+            entry: base_address,
+            blocks: vec![],
+        };
+    }
+
+    // Identify basic-block leaders.
+    let leaders = find_leaders(&instructions, base_address);
+
+    // Map instruction address -> index for fast lookup.
+    let addr_to_idx: BTreeMap<u64, usize> = instructions
+        .iter()
+        .enumerate()
+        .map(|(i, ins)| (ins.ip(), i))
+        .collect();
+
+    // Assign a contiguous BlockId to each leader.
+    let leader_to_block: BTreeMap<u64, BlockId> = leaders
+        .iter()
+        .enumerate()
+        .map(|(i, &addr)| (addr, i as BlockId))
+        .collect();
+
+    let leader_addrs: Vec<u64> = leaders.into_iter().collect();
+    let mut blocks = Vec::with_capacity(leader_addrs.len());
+
+    for (bi, &leader) in leader_addrs.iter().enumerate() {
+        let Some(&start) = addr_to_idx.get(&leader) else {
+            continue;
+        };
+        let end = leader_addrs
+            .get(bi + 1)
+            .and_then(|a| addr_to_idx.get(a))
+            .copied()
+            .unwrap_or(instructions.len());
+
+        let slice = &instructions[start..end];
+        if slice.is_empty() {
+            continue;
+        }
+
+        let mut ctx = LiftCtx::new();
+        for ins in slice {
+            lift_instruction(&mut ctx, ins, base_address);
+        }
+
+        let last = &slice[slice.len() - 1];
+        let successors = block_successors(last, &leader_to_block);
+
+        blocks.push(Block {
+            id: bi as BlockId,
+            address: leader,
+            effects: ctx.effects,
+            successors,
+        });
+    }
+
+    FunctionIr {
+        entry: base_address,
+        blocks,
+    }
 }
 
-struct FunctionBuilder {
-    code: Vec<u8>,
-    base: u64,
-    entry: u64,
-    blocks: BTreeMap<u64, BlockBuilder>,
-    next_value: ValueId,
-    queue: VecDeque<u64>,
-    visited: std::collections::HashSet<u64>,
+// ---------------------------------------------------------------------------
+// Decode + block splitting
+// ---------------------------------------------------------------------------
+
+fn decode_all(bytes: &[u8], ip: u64) -> Vec<Instruction> {
+    let mut dec = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE);
+    let mut out = Vec::new();
+    while dec.can_decode() {
+        out.push(dec.decode());
+    }
+    out
 }
 
-struct BlockBuilder {
-    address: u64,
+/// Collect the set of basic-block leader addresses.
+fn find_leaders(instructions: &[Instruction], entry: u64) -> BTreeSet<u64> {
+    let valid: BTreeSet<u64> = instructions.iter().map(|i| i.ip()).collect();
+    let mut leaders = BTreeSet::new();
+    leaders.insert(entry);
+
+    for ins in instructions {
+        match ins.flow_control() {
+            FlowControl::ConditionalBranch => {
+                if let Some(t) = near_target(ins) {
+                    if valid.contains(&t) {
+                        leaders.insert(t);
+                    }
+                }
+                if valid.contains(&ins.next_ip()) {
+                    leaders.insert(ins.next_ip());
+                }
+            }
+            FlowControl::UnconditionalBranch => {
+                if let Some(t) = near_target(ins) {
+                    if valid.contains(&t) {
+                        leaders.insert(t);
+                    }
+                }
+                if valid.contains(&ins.next_ip()) {
+                    leaders.insert(ins.next_ip());
+                }
+            }
+            FlowControl::Return | FlowControl::IndirectBranch => {
+                if valid.contains(&ins.next_ip()) {
+                    leaders.insert(ins.next_ip());
+                }
+            }
+            _ => {}
+        }
+    }
+    leaders
+}
+
+/// Return the near-branch target if the instruction has one.
+fn near_target(ins: &Instruction) -> Option<u64> {
+    for i in 0..ins.op_count() {
+        match ins.op_kind(i) {
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                return Some(ins.near_branch_target());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Determine successor block IDs from the last instruction in a block.
+fn block_successors(last: &Instruction, map: &BTreeMap<u64, BlockId>) -> Vec<BlockId> {
+    let mut s = Vec::new();
+    match last.flow_control() {
+        FlowControl::ConditionalBranch => {
+            // Taken target first, then fall-through.
+            if let Some(t) = near_target(last) {
+                if let Some(&b) = map.get(&t) {
+                    s.push(b);
+                }
+            }
+            if let Some(&b) = map.get(&last.next_ip()) {
+                s.push(b);
+            }
+        }
+        FlowControl::UnconditionalBranch => {
+            if let Some(t) = near_target(last) {
+                if let Some(&b) = map.get(&t) {
+                    s.push(b);
+                }
+            }
+        }
+        FlowControl::Return | FlowControl::IndirectBranch => {
+            // No known successors.
+        }
+        // Sequential / Call / IndirectCall -- fall through.
+        _ => {
+            if let Some(&b) = map.get(&last.next_ip()) {
+                s.push(b);
+            }
+        }
+    }
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Lift context -- value numbering within a single basic block
+// ---------------------------------------------------------------------------
+
+/// Where a destination write goes back to.
+enum Dest {
+    Reg(Register),
+    Mem(ValueId),
+    None,
+}
+
+/// What produced the flags most recently.
+#[derive(Clone, Copy)]
+enum FlagOrigin {
+    /// CMP or SUB -- flags compare `left` against `right`.
+    Cmp { left: ValueId, right: ValueId },
+    /// An ALU result -- flags compare `value` against zero.
+    Result { value: ValueId },
+    /// Unknown (start of block or unsupported instruction).
+    Unknown,
+}
+
+struct LiftCtx {
+    next_val: ValueId,
+    regs: BTreeMap<Register, ValueId>,
+    flags: FlagOrigin,
     effects: Vec<Effect>,
-    successors: Vec<u64>,
 }
 
-/// What lifting a single instruction produces — collected first, applied after.
-struct LiftResult {
-    effects: Vec<Effect>,
-    successors: Vec<u64>,
-    queue: Vec<u64>,
-    terminated: bool,
-}
-
-impl LiftResult {
+impl LiftCtx {
     fn new() -> Self {
-        Self { effects: Vec::new(), successors: Vec::new(), queue: Vec::new(), terminated: false }
-    }
-
-    fn effect(&mut self, opcode: Opcode, width: u16, result: ValueId, operands: [ValueId; 2], origin: u32) {
-        self.effects.push(Effect { opcode, width, result, operands, origin });
-    }
-}
-
-impl FunctionBuilder {
-    fn new(code: &[u8], base: u64, entry: u64) -> Self {
         Self {
-            code: code.to_vec(),
-            base,
-            entry,
-            blocks: BTreeMap::new(),
-            next_value: 0,
-            queue: VecDeque::from([entry]),
-            visited: std::collections::HashSet::new(),
+            next_val: 1, // 0 = "no operand"
+            regs: BTreeMap::new(),
+            flags: FlagOrigin::Unknown,
+            effects: Vec::new(),
         }
     }
 
-    fn alloc_value(&mut self) -> ValueId {
-        let v = self.next_value;
-        self.next_value += 1;
+    fn alloc(&mut self) -> ValueId {
+        let v = self.next_val;
+        self.next_val += 1;
         v
     }
 
-    fn build(&mut self) {
-        while let Some(addr) = self.queue.pop_front() {
-            if self.visited.contains(&addr) {
-                continue;
-            }
-            self.visited.insert(addr);
-            self.decode_block(addr);
-        }
-    }
-
-    fn decode_block(&mut self, start: u64) {
-        let offset = match (start).checked_sub(self.base) {
-            Some(o) if (o as usize) < self.code.len() => o as usize,
-            _ => return,
-        };
-
-        self.blocks.entry(start).or_insert_with(|| BlockBuilder {
-            address: start,
-            effects: Vec::new(),
-            successors: Vec::new(),
+    /// Emit an effect and return its result [`ValueId`].
+    fn emit(
+        &mut self,
+        opcode: Opcode,
+        width: u16,
+        operands: [ValueId; 2],
+        origin: u32,
+    ) -> ValueId {
+        let result = self.alloc();
+        self.effects.push(Effect {
+            opcode,
+            width,
+            result,
+            operands,
+            origin,
         });
+        result
+    }
 
-        // Collect all instructions first to avoid borrow conflicts.
-        let decoder = iced_x86::Decoder::with_ip(64, &self.code[offset..], start, 0);
-        let instructions: Vec<iced_x86::Instruction> = decoder.into_iter().collect();
+    /// Emit a constant.  The 64-bit value is split across `operands[0..1]`.
+    fn emit_const(&mut self, value: u64, width: u16, origin: u32) -> ValueId {
+        let lo = value as u32;
+        let hi = (value >> 32) as u32;
+        self.emit(Opcode::Const, width, [lo, hi], origin)
+    }
 
-        let mut current_addr = start;
-        for insn in &instructions {
-            if insn.is_invalid() {
-                break;
-            }
+    // ---- register tracking ------------------------------------------------
 
-            // If this address starts a different block (branch target), add fall-through and stop.
-            if current_addr != start && self.blocks.contains_key(&current_addr) {
-                self.blocks.get_mut(&start).unwrap().successors.push(current_addr);
-                break;
-            }
-
-            let result = self.lift_instruction(insn);
-
-            // Apply the result to the block.
-            let block = self.blocks.get_mut(&start).unwrap();
-            block.effects.extend(result.effects);
-            block.successors.extend(result.successors);
-            for target in result.queue {
-                self.queue.push_back(target);
-            }
-
-            current_addr = insn.next_ip();
-
-            if result.terminated {
-                break;
-            }
+    fn read_reg(&mut self, reg: Register) -> ValueId {
+        if reg == Register::None {
+            return 0;
+        }
+        let full = reg.full_register();
+        if let Some(&v) = self.regs.get(&full) {
+            v
+        } else {
+            // First reference in this block -- treat as block input.
+            let v = self.alloc();
+            self.regs.insert(full, v);
+            v
         }
     }
 
-    fn lift_instruction(&mut self, insn: &iced_x86::Instruction) -> LiftResult {
-        use iced_x86::Mnemonic;
-        let addr = insn.ip();
-        let origin = (addr - self.base) as u32;
-        let mut r = LiftResult::new();
+    fn write_reg(&mut self, reg: Register, val: ValueId) {
+        if reg != Register::None {
+            self.regs.insert(reg.full_register(), val);
+        }
+    }
 
-        match insn.mnemonic() {
-            // === NOP ===
-            Mnemonic::Nop | Mnemonic::Fnop | Mnemonic::Int3
-            | Mnemonic::Endbr64 | Mnemonic::Endbr32 => {}
+    // ---- operand helpers --------------------------------------------------
 
-            // === MOV variants ===
-            Mnemonic::Mov | Mnemonic::Movzx | Mnemonic::Movsx | Mnemonic::Movsxd => {
-                let src = self.alloc_value();
-                let _dst = self.alloc_value();
-                let result = self.alloc_value();
-                let width = operand_width(insn, 0);
-                let opcode = match insn.mnemonic() {
-                    Mnemonic::Movzx => Opcode::ZeroExtend,
-                    Mnemonic::Movsx | Mnemonic::Movsxd => Opcode::SignExtend,
-                    _ => Opcode::Add,
-                };
-                r.effect(opcode, width, result, [src, 0], origin);
+    /// Read the destination operand (op 0) and return both its current
+    /// value and a [`Dest`] token for later writeback.
+    fn read_dst(&mut self, ins: &Instruction, width: u16, origin: u32) -> (ValueId, Dest) {
+        match ins.op_kind(0) {
+            OpKind::Register => {
+                let r = ins.op_register(0);
+                (self.read_reg(r), Dest::Reg(r))
             }
-
-            // === Arithmetic ===
-            Mnemonic::Add  => { self.emit_binop(&mut r, insn, Opcode::Add); }
-            Mnemonic::Sub | Mnemonic::Cmp  => { self.emit_binop(&mut r, insn, Opcode::Sub); }
-            Mnemonic::And | Mnemonic::Test => { self.emit_binop(&mut r, insn, Opcode::And); }
-            Mnemonic::Or   => { self.emit_binop(&mut r, insn, Opcode::Or); }
-            Mnemonic::Xor  => { self.emit_binop(&mut r, insn, Opcode::Xor); }
-            Mnemonic::Shl  => { self.emit_binop(&mut r, insn, Opcode::Shl); }
-            Mnemonic::Shr  => { self.emit_binop(&mut r, insn, Opcode::ShrU); }
-            Mnemonic::Sar  => { self.emit_binop(&mut r, insn, Opcode::ShrS); }
-            Mnemonic::Imul => { self.emit_binop(&mut r, insn, Opcode::Mul); }
-
-            Mnemonic::Inc => {
-                let v = self.alloc_value();
-                let one = self.alloc_value();
-                let res = self.alloc_value();
-                let w = operand_width(insn, 0);
-                r.effect(Opcode::Const, w, one, [1, 0], origin);
-                r.effect(Opcode::Add, w, res, [v, one], origin);
+            OpKind::Memory => {
+                let addr = self.compute_mem_addr(ins, origin);
+                let val = self.emit(Opcode::Load, width, [addr, 0], origin);
+                (val, Dest::Mem(addr))
             }
-            Mnemonic::Dec => {
-                let v = self.alloc_value();
-                let one = self.alloc_value();
-                let res = self.alloc_value();
-                let w = operand_width(insn, 0);
-                r.effect(Opcode::Const, w, one, [1, 0], origin);
-                r.effect(Opcode::Sub, w, res, [v, one], origin);
-            }
-            Mnemonic::Neg => {
-                let v = self.alloc_value();
-                let zero = self.alloc_value();
-                let res = self.alloc_value();
-                let w = operand_width(insn, 0);
-                r.effect(Opcode::Const, w, zero, [0, 0], origin);
-                r.effect(Opcode::Sub, w, res, [zero, v], origin);
-            }
-            Mnemonic::Not => {
-                let v = self.alloc_value();
-                let mask = self.alloc_value();
-                let res = self.alloc_value();
-                let w = operand_width(insn, 0);
-                r.effect(Opcode::Const, w, mask, [u32::MAX, u32::MAX], origin);
-                r.effect(Opcode::Xor, w, res, [v, mask], origin);
-            }
-
-            // === LEA ===
-            Mnemonic::Lea => {
-                let res = self.alloc_value();
-                r.effect(Opcode::Add, 64, res, [0, 0], origin);
-            }
-
-            // === Stack ===
-            Mnemonic::Push => {
-                let v = self.alloc_value();
-                let res = self.alloc_value();
-                r.effect(Opcode::Store, 64, res, [v, 0], origin);
-            }
-            Mnemonic::Pop => {
-                let res = self.alloc_value();
-                r.effect(Opcode::Load, 64, res, [0, 0], origin);
-            }
-
-            // === Control flow terminators ===
-            Mnemonic::Ret | Mnemonic::Retf => {
-                let res = self.alloc_value();
-                r.effect(Opcode::Return, 64, res, [0, 0], origin);
-                r.terminated = true;
-            }
-            Mnemonic::Jmp => {
-                if let Some(target) = branch_target(insn) {
-                    r.successors.push(target);
-                    r.queue.push(target);
-                    let res = self.alloc_value();
-                    r.effect(Opcode::Branch, 0, res, [target as u32, (target >> 32) as u32], origin);
-                } else {
-                    let res = self.alloc_value();
-                    r.effect(Opcode::Opaque, 0, res, [0, 0], origin);
-                }
-                r.terminated = true;
-            }
-            Mnemonic::Call => {
-                let res = self.alloc_value();
-                if let Some(target) = branch_target(insn) {
-                    r.effect(Opcode::Call, 64, res, [target as u32, (target >> 32) as u32], origin);
-                } else {
-                    r.effect(Opcode::Call, 64, res, [0, 0], origin);
-                }
-            }
-
-            // === Conditional branches ===
-            m if is_jcc(m) => {
-                let next = insn.next_ip();
-                if let Some(target) = branch_target(insn) {
-                    r.successors.push(target);
-                    r.successors.push(next);
-                    r.queue.push(target);
-                    r.queue.push(next);
-                    let res = self.alloc_value();
-                    r.effect(Opcode::CondBranch, 0, res, [target as u32, next as u32], origin);
-                }
-                r.terminated = true;
-            }
-
-            // === CMOVcc ===
-            m if is_cmov(m) => {
-                let res = self.alloc_value();
-                r.effect(Opcode::Add, operand_width(insn, 0), res, [0, 0], origin);
-            }
-
-            // === SETcc ===
-            m if is_setcc(m) => {
-                let res = self.alloc_value();
-                r.effect(Opcode::CmpEq, 8, res, [0, 0], origin);
-            }
-
-            // === Everything else → Opaque ===
             _ => {
-                let res = self.alloc_value();
-                r.effect(Opcode::Opaque, 0, res, [0, 0], origin);
+                let v = self.emit(Opcode::Undefined, width, [0, 0], origin);
+                (v, Dest::None)
             }
         }
-
-        r
     }
 
-    fn emit_binop(&mut self, r: &mut LiftResult, insn: &iced_x86::Instruction, opcode: Opcode) {
-        let left = self.alloc_value();
-        let right = self.alloc_value();
-        let result = self.alloc_value();
-        let width = operand_width(insn, 0);
-        let origin = (insn.ip() - self.base) as u32;
-        r.effect(opcode, width, result, [left, right], origin);
+    fn write_dst(&mut self, dest: Dest, val: ValueId, width: u16, origin: u32) {
+        match dest {
+            Dest::Reg(r) => self.write_reg(r, val),
+            Dest::Mem(addr) => {
+                self.emit(Opcode::Store, width, [addr, val], origin);
+            }
+            Dest::None => {}
+        }
     }
 
-    fn finish(self) -> FunctionIr {
-        let addr_to_id: HashMap<u64, BlockId> = self.blocks.keys()
-            .enumerate()
-            .map(|(i, &addr)| (addr, i as BlockId))
-            .collect();
+    /// Read a source operand (register, memory, or immediate).
+    fn read_src(&mut self, ins: &Instruction, idx: u32, width: u16, origin: u32) -> ValueId {
+        match ins.op_kind(idx) {
+            OpKind::Register => self.read_reg(ins.op_register(idx)),
+            OpKind::Memory => {
+                let addr = self.compute_mem_addr(ins, origin);
+                self.emit(Opcode::Load, width, [addr, 0], origin)
+            }
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+                self.emit_const(ins.near_branch_target(), width, origin)
+            }
+            _ => {
+                let imm = read_imm(ins, idx);
+                self.emit_const(imm, width, origin)
+            }
+        }
+    }
 
-        let blocks: Vec<Block> = self.blocks.into_iter().map(|(addr, bb)| {
-            let id = addr_to_id[&addr];
-            let successors = bb.successors.iter()
-                .filter_map(|&a| addr_to_id.get(&a).copied())
-                .collect();
-            Block { id, address: addr, effects: bb.effects, successors }
-        }).collect();
+    // ---- memory address computation ---------------------------------------
 
-        FunctionIr { entry: self.entry, blocks }
+    /// Build an effective-address value: `base + index*scale + disp`.
+    fn compute_mem_addr(&mut self, ins: &Instruction, origin: u32) -> ValueId {
+        let base = ins.memory_base();
+        let index = ins.memory_index();
+        let scale = ins.memory_index_scale();
+        let disp = ins.memory_displacement64();
+
+        // RIP-relative: iced-x86 stores the absolute target in `disp`.
+        if base == Register::RIP {
+            return self.emit_const(disp, 64, origin);
+        }
+
+        let mut addr: Option<ValueId> = None;
+
+        if base != Register::None {
+            addr = Some(self.read_reg(base));
+        }
+
+        if index != Register::None {
+            let mut idx = self.read_reg(index);
+            if scale > 1 {
+                let s = self.emit_const(scale as u64, 64, origin);
+                idx = self.emit(Opcode::Mul, 64, [idx, s], origin);
+            }
+            addr = Some(match addr {
+                Some(a) => self.emit(Opcode::Add, 64, [a, idx], origin),
+                None => idx,
+            });
+        }
+
+        if disp != 0 {
+            let d = self.emit_const(disp, 64, origin);
+            addr = Some(match addr {
+                Some(a) => self.emit(Opcode::Add, 64, [a, d], origin),
+                None => d,
+            });
+        }
+
+        addr.unwrap_or_else(|| self.emit_const(0, 64, origin))
+    }
+
+    // ---- flag / condition helpers -----------------------------------------
+
+    fn update_flags(
+        &mut self,
+        opcode: Opcode,
+        left: ValueId,
+        right: ValueId,
+        result: ValueId,
+    ) {
+        self.flags = match opcode {
+            // SUB (and CMP, which is SUB without writeback) --
+            // flag comparisons relate the original operands.
+            Opcode::Sub => FlagOrigin::Cmp { left, right },
+            // Everything else -- flags relate the result to zero.
+            _ => FlagOrigin::Result { value: result },
+        };
+    }
+
+    /// Emit a comparison effect for a conditional-jump mnemonic.
+    fn emit_condition(&mut self, mnemonic: Mnemonic, origin: u32) -> ValueId {
+        let (left, right) = match self.flags {
+            FlagOrigin::Cmp { left, right } => (left, right),
+            FlagOrigin::Result { value } => {
+                let zero = self.emit_const(0, 64, origin);
+                (value, zero)
+            }
+            FlagOrigin::Unknown => {
+                return self.emit(Opcode::Opaque, 1, [0, 0], origin);
+            }
+        };
+        let (op, l, r) = jcc_comparison(mnemonic, left, right);
+        self.emit(op, 1, [l, r], origin)
     }
 }
 
-fn operand_width(insn: &iced_x86::Instruction, op: u32) -> u16 {
-    use iced_x86::OpKind;
-    match insn.op_kind(op) {
-        OpKind::Register => register_width(insn.op_register(op)),
-        OpKind::Memory => insn.memory_size().size() as u16 * 8,
-        OpKind::Immediate8 | OpKind::Immediate8_2nd => 8,
-        OpKind::Immediate16 => 16,
-        OpKind::Immediate32 | OpKind::Immediate32to64 => 32,
-        OpKind::Immediate64 => 64,
+// ---------------------------------------------------------------------------
+// Instruction lifting -- the main dispatch
+// ---------------------------------------------------------------------------
+
+fn lift_instruction(ctx: &mut LiftCtx, ins: &Instruction, base: u64) {
+    let origin = ins.ip().wrapping_sub(base) as u32;
+    let width = op_width(ins);
+
+    use Mnemonic::*;
+    match ins.mnemonic() {
+        // -- data movement --------------------------------------------------
+        Mov => lift_mov(ctx, ins, width, origin),
+        Movzx => lift_extend_move(ctx, ins, Opcode::ZeroExtend, width, origin),
+        Movsx | Movsxd => lift_extend_move(ctx, ins, Opcode::SignExtend, width, origin),
+        Lea => lift_lea(ctx, ins, origin),
+        Push => lift_push(ctx, ins, origin),
+        Pop => lift_pop(ctx, ins, origin),
+
+        // -- arithmetic / logic ---------------------------------------------
+        Add => lift_binop(ctx, ins, Opcode::Add, true, origin),
+        Sub => lift_binop(ctx, ins, Opcode::Sub, true, origin),
+        And => lift_binop(ctx, ins, Opcode::And, true, origin),
+        Or => lift_binop(ctx, ins, Opcode::Or, true, origin),
+        Xor => lift_binop(ctx, ins, Opcode::Xor, true, origin),
+        Shl | Sal => lift_binop(ctx, ins, Opcode::Shl, true, origin),
+        Shr => lift_binop(ctx, ins, Opcode::ShrU, true, origin),
+        Sar => lift_binop(ctx, ins, Opcode::ShrS, true, origin),
+
+        // -- comparison (no writeback) --------------------------------------
+        Cmp => lift_binop(ctx, ins, Opcode::Sub, false, origin),
+        Test => lift_binop(ctx, ins, Opcode::And, false, origin),
+
+        // -- control flow ---------------------------------------------------
+        Jmp => lift_jmp(ctx, ins, origin),
+        Call => lift_call(ctx, ins, origin),
+        Ret => {
+            ctx.emit(Opcode::Return, 64, [0, 0], origin);
+        }
+
+        // -- conditional jumps ----------------------------------------------
+        Je | Jne | Jb | Jae | Jbe | Ja | Jl | Jge | Jle | Jg | Js | Jns
+        | Jo | Jno | Jp | Jnp => lift_jcc(ctx, ins, origin),
+
+        // -- nops -----------------------------------------------------------
+        Nop | Endbr64 | Endbr32 => { /* intentionally empty */ }
+
+        // -- everything else -> opaque --------------------------------------
+        _ => {
+            ctx.emit(Opcode::Opaque, width, [0, 0], origin);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Individual instruction lifters
+// ---------------------------------------------------------------------------
+
+/// MOV dst, src -- register/memory/immediate in any combination.
+fn lift_mov(ctx: &mut LiftCtx, ins: &Instruction, width: u16, origin: u32) {
+    if ins.op_count() < 2 {
+        ctx.emit(Opcode::Opaque, width, [0, 0], origin);
+        return;
+    }
+    let src = ctx.read_src(ins, 1, width, origin);
+    match ins.op_kind(0) {
+        OpKind::Register => ctx.write_reg(ins.op_register(0), src),
+        OpKind::Memory => {
+            let addr = ctx.compute_mem_addr(ins, origin);
+            ctx.emit(Opcode::Store, width, [addr, src], origin);
+        }
+        _ => {
+            ctx.emit(Opcode::Opaque, width, [0, 0], origin);
+        }
+    }
+}
+
+/// MOVZX / MOVSX / MOVSXD -- zero- or sign-extending move.
+fn lift_extend_move(
+    ctx: &mut LiftCtx,
+    ins: &Instruction,
+    ext_op: Opcode,
+    dst_width: u16,
+    origin: u32,
+) {
+    if ins.op_count() < 2 {
+        ctx.emit(Opcode::Opaque, dst_width, [0, 0], origin);
+        return;
+    }
+    let src_width = src_operand_width(ins, 1);
+    let src = ctx.read_src(ins, 1, src_width, origin);
+    let result = ctx.emit(ext_op, dst_width, [src, 0], origin);
+    if ins.op_kind(0) == OpKind::Register {
+        ctx.write_reg(ins.op_register(0), result);
+    }
+}
+
+/// Two-operand ALU: ADD, SUB, AND, OR, XOR, SHL, SHR, SAR, CMP, TEST.
+///
+/// `writes` is `false` for CMP and TEST (flag-only, no writeback).
+fn lift_binop(
+    ctx: &mut LiftCtx,
+    ins: &Instruction,
+    opcode: Opcode,
+    writes: bool,
+    origin: u32,
+) {
+    let width = op_width(ins);
+    if ins.op_count() < 2 {
+        ctx.emit(Opcode::Opaque, width, [0, 0], origin);
+        return;
+    }
+    let (left, dest) = ctx.read_dst(ins, width, origin);
+    let right = ctx.read_src(ins, 1, width, origin);
+    let result = ctx.emit(opcode, width, [left, right], origin);
+    ctx.update_flags(opcode, left, right, result);
+    if writes {
+        ctx.write_dst(dest, result, width, origin);
+    }
+}
+
+/// LEA dst, [mem] -- compute address without loading.
+fn lift_lea(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
+    if ins.op_count() < 2 || ins.op_kind(0) != OpKind::Register {
+        let w = op_width(ins);
+        ctx.emit(Opcode::Opaque, w, [0, 0], origin);
+        return;
+    }
+    let addr = ctx.compute_mem_addr(ins, origin);
+    ctx.write_reg(ins.op_register(0), addr);
+}
+
+/// PUSH src -- decrement RSP, then store value.
+fn lift_push(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
+    let width = push_pop_width(ins);
+    let val = ctx.read_src(ins, 0, width, origin);
+    let rsp = ctx.read_reg(Register::RSP);
+    let size = ctx.emit_const(width as u64 / 8, 64, origin);
+    let new_rsp = ctx.emit(Opcode::Sub, 64, [rsp, size], origin);
+    ctx.emit(Opcode::Store, width, [new_rsp, val], origin);
+    ctx.write_reg(Register::RSP, new_rsp);
+}
+
+/// POP dst -- load value from [RSP], then increment RSP.
+fn lift_pop(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
+    let width = push_pop_width(ins);
+    let rsp = ctx.read_reg(Register::RSP);
+    let val = ctx.emit(Opcode::Load, width, [rsp, 0], origin);
+    let size = ctx.emit_const(width as u64 / 8, 64, origin);
+    let new_rsp = ctx.emit(Opcode::Add, 64, [rsp, size], origin);
+    ctx.write_reg(Register::RSP, new_rsp);
+    if ins.op_kind(0) == OpKind::Register {
+        ctx.write_reg(ins.op_register(0), val);
+    }
+}
+
+/// JMP -- unconditional branch (direct or indirect).
+fn lift_jmp(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
+    let target = resolve_branch_target(ctx, ins, origin);
+    ctx.emit(Opcode::Branch, 64, [target, 0], origin);
+}
+
+/// CALL -- direct or indirect call.
+fn lift_call(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
+    let target = resolve_branch_target(ctx, ins, origin);
+    ctx.emit(Opcode::Call, 64, [target, 0], origin);
+}
+
+/// Jcc -- conditional jump.  Emits a comparison + CondBranch.
+fn lift_jcc(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) {
+    let cond = ctx.emit_condition(ins.mnemonic(), origin);
+    ctx.emit(Opcode::CondBranch, 1, [cond, 0], origin);
+}
+
+/// Shared helper: resolve the target value for a branch or call.
+fn resolve_branch_target(ctx: &mut LiftCtx, ins: &Instruction, origin: u32) -> ValueId {
+    match ins.op_kind(0) {
+        OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64 => {
+            ctx.emit_const(ins.near_branch_target(), 64, origin)
+        }
+        OpKind::Register => ctx.read_reg(ins.op_register(0)),
+        OpKind::Memory => {
+            let addr = ctx.compute_mem_addr(ins, origin);
+            ctx.emit(Opcode::Load, 64, [addr, 0], origin)
+        }
+        _ => ctx.emit(Opcode::Undefined, 64, [0, 0], origin),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Map a Jcc mnemonic to an IR comparison opcode and operand order.
+fn jcc_comparison(
+    mnemonic: Mnemonic,
+    left: ValueId,
+    right: ValueId,
+) -> (Opcode, ValueId, ValueId) {
+    use Mnemonic::*;
+    match mnemonic {
+        Je => (Opcode::CmpEq, left, right),
+        Jne => (Opcode::CmpNe, left, right),
+        Jb => (Opcode::CmpLtU, left, right),
+        Jbe => (Opcode::CmpLeU, left, right),
+        Jl => (Opcode::CmpLtS, left, right),
+        Jle => (Opcode::CmpLeS, left, right),
+        // Inverted: a > b is b < a; a >= b is b <= a.
+        Ja => (Opcode::CmpLtU, right, left),
+        Jae => (Opcode::CmpLeU, right, left),
+        Jg => (Opcode::CmpLtS, right, left),
+        Jge => (Opcode::CmpLeS, right, left),
+        // Sign / overflow / parity -- not modelled precisely yet.
+        _ => (Opcode::Opaque, left, right),
+    }
+}
+
+/// Extract an immediate value from operand `idx` as a u64.
+fn read_imm(ins: &Instruction, idx: u32) -> u64 {
+    match ins.op_kind(idx) {
+        OpKind::Immediate8 => ins.immediate8() as u64,
+        OpKind::Immediate8_2nd => ins.immediate8_2nd() as u64,
+        OpKind::Immediate16 => ins.immediate16() as u64,
+        OpKind::Immediate32 => ins.immediate32() as u64,
+        OpKind::Immediate64 => ins.immediate64(),
+        OpKind::Immediate8to16 => ins.immediate8to16() as i64 as u64,
+        OpKind::Immediate8to32 => ins.immediate8to32() as i64 as u64,
+        OpKind::Immediate8to64 => ins.immediate8to64() as u64,
+        OpKind::Immediate32to64 => ins.immediate32to64() as u64,
+        _ => 0,
+    }
+}
+
+/// Determine the natural operation width from the instruction's operands.
+fn op_width(ins: &Instruction) -> u16 {
+    // Prefer the first register operand's width.
+    for i in 0..ins.op_count() {
+        if ins.op_kind(i) == OpKind::Register {
+            let r = ins.op_register(i);
+            if r != Register::None {
+                let sz = r.size();
+                if sz > 0 {
+                    return sz as u16 * 8;
+                }
+            }
+        }
+    }
+    // Fall back to the memory operand size.
+    let msz = ins.memory_size().size();
+    if msz > 0 {
+        msz as u16 * 8
+    } else {
+        64
+    }
+}
+
+/// Width of a specific source operand (may differ from dest for MOVZX etc.).
+fn src_operand_width(ins: &Instruction, idx: u32) -> u16 {
+    match ins.op_kind(idx) {
+        OpKind::Register => {
+            let r = ins.op_register(idx);
+            if r != Register::None && r.size() > 0 {
+                r.size() as u16 * 8
+            } else {
+                64
+            }
+        }
+        OpKind::Memory => {
+            let msz = ins.memory_size().size();
+            if msz > 0 {
+                msz as u16 * 8
+            } else {
+                64
+            }
+        }
         _ => 64,
     }
 }
 
-fn register_width(reg: iced_x86::Register) -> u16 {
-    use iced_x86::Register;
-    match reg {
-        Register::AL | Register::BL | Register::CL | Register::DL
-        | Register::AH | Register::BH | Register::CH | Register::DH
-        | Register::SIL | Register::DIL | Register::SPL | Register::BPL
-        | Register::R8L | Register::R9L | Register::R10L | Register::R11L
-        | Register::R12L | Register::R13L | Register::R14L | Register::R15L => 8,
-        Register::AX | Register::BX | Register::CX | Register::DX
-        | Register::SI | Register::DI | Register::SP | Register::BP
-        | Register::R8W | Register::R9W | Register::R10W | Register::R11W
-        | Register::R12W | Register::R13W | Register::R14W | Register::R15W => 16,
-        Register::EAX | Register::EBX | Register::ECX | Register::EDX
-        | Register::ESI | Register::EDI | Register::ESP | Register::EBP
-        | Register::R8D | Register::R9D | Register::R10D | Register::R11D
-        | Register::R12D | Register::R13D | Register::R14D | Register::R15D => 32,
-        _ => 64,
-    }
-}
-
-fn branch_target(insn: &iced_x86::Instruction) -> Option<u64> {
-    use iced_x86::OpKind;
-    if insn.op_count() >= 1 {
-        match insn.op_kind(0) {
-            OpKind::NearBranch16 => Some(insn.near_branch16() as u64),
-            OpKind::NearBranch32 => Some(insn.near_branch32() as u64),
-            OpKind::NearBranch64 => Some(insn.near_branch64()),
-            OpKind::FarBranch16 => Some(insn.far_branch16() as u64),
-            OpKind::FarBranch32 => Some(insn.far_branch32() as u64),
-            _ => None,
+/// Width for PUSH / POP in 64-bit mode.
+fn push_pop_width(ins: &Instruction) -> u16 {
+    if ins.op_kind(0) == OpKind::Register {
+        let sz = ins.op_register(0).size() as u16 * 8;
+        // 32-bit push does not exist in long mode; treat as 64.
+        if sz == 32 {
+            64
+        } else {
+            sz
         }
     } else {
-        None
+        64
     }
 }
 
-fn is_jcc(m: iced_x86::Mnemonic) -> bool {
-    use iced_x86::Mnemonic::*;
-    matches!(m,
-        Ja | Jae | Jb | Jbe | Je | Jg | Jge | Jl | Jle | Jne
-        | Jo | Jno | Jp | Jnp | Js | Jns | Jecxz | Jrcxz | Loop | Loope | Loopne
-    )
-}
-
-fn is_cmov(m: iced_x86::Mnemonic) -> bool {
-    use iced_x86::Mnemonic::*;
-    matches!(m,
-        Cmova | Cmovae | Cmovb | Cmovbe | Cmove | Cmovg | Cmovge
-        | Cmovl | Cmovle | Cmovne | Cmovo | Cmovno | Cmovp | Cmovnp
-        | Cmovs | Cmovns
-    )
-}
-
-fn is_setcc(m: iced_x86::Mnemonic) -> bool {
-    use iced_x86::Mnemonic::*;
-    matches!(m,
-        Seta | Setae | Setb | Setbe | Sete | Setg | Setge
-        | Setl | Setle | Setne | Seto | Setno | Setp | Setnp
-        | Sets | Setns
-    )
-}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn decode_ret_only() {
-        let code = [0xC3u8];
-        let ir = decode_function(&code, 0x1000, 0x1000);
-        assert_eq!(ir.blocks.len(), 1);
-        assert!(ir.blocks[0].effects.iter().any(|e| e.opcode == Opcode::Return));
+    fn empty_input() {
+        let ir = decode_function(&[], 0x1000);
+        assert_eq!(ir.entry, 0x1000);
+        assert!(ir.blocks.is_empty());
     }
 
     #[test]
-    fn decode_nop_ret() {
-        let code = [0x90u8, 0x90, 0xC3];
-        let ir = decode_function(&code, 0x1000, 0x1000);
+    fn simple_ret() {
+        // c3 = ret
+        let ir = decode_function(&[0xc3], 0x1000);
         assert_eq!(ir.blocks.len(), 1);
-        assert!(ir.blocks[0].effects.iter().any(|e| e.opcode == Opcode::Return));
+        let b = &ir.blocks[0];
+        assert_eq!(b.address, 0x1000);
+        assert!(b.successors.is_empty(), "RET has no successors");
+        assert!(
+            b.effects.iter().any(|e| e.opcode == Opcode::Return),
+            "expected a Return effect",
+        );
     }
 
     #[test]
-    fn decode_add_ret() {
-        // 48 01 f7 = add rdi, rsi;  C3 = ret
-        let code = [0x48u8, 0x01, 0xf7, 0xC3];
-        let ir = decode_function(&code, 0x1000, 0x1000);
+    fn mov_imm_and_ret() {
+        // 48 c7 c0 2a 00 00 00 = mov rax, 0x2a
+        // c3                   = ret
+        let code = [0x48, 0xc7, 0xc0, 0x2a, 0x00, 0x00, 0x00, 0xc3];
+        let ir = decode_function(&code, 0x1000);
         assert_eq!(ir.blocks.len(), 1);
-        assert!(ir.blocks[0].effects.iter().any(|e| e.opcode == Opcode::Add));
-        assert!(ir.blocks[0].effects.iter().any(|e| e.opcode == Opcode::Return));
+        let effects = &ir.blocks[0].effects;
+        assert!(effects.iter().any(|e| e.opcode == Opcode::Const));
+        assert!(effects.iter().any(|e| e.opcode == Opcode::Return));
     }
 
     #[test]
-    fn decode_conditional_branch() {
-        // 48 85 ff = test rdi,rdi; 74 02 = je +2; 31 c0 = xor eax,eax; C3 = ret
-        let code = [0x48u8, 0x85, 0xff, 0x74, 0x02, 0x31, 0xc0, 0xC3];
-        let ir = decode_function(&code, 0x1000, 0x1000);
-        assert!(ir.blocks.len() >= 2, "should have >=2 blocks; got {}", ir.blocks.len());
+    fn conditional_branch_splits_blocks() {
+        // 48 85 c0       = test rax, rax
+        // 74 01          = je +1   (target = 0x1006)
+        // c3             = ret     (at 0x1005)
+        // c3             = ret     (at 0x1006, target of je)
+        let code = [0x48, 0x85, 0xc0, 0x74, 0x01, 0xc3, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert!(
+            ir.blocks.len() >= 2,
+            "expected at least 2 blocks, got {}",
+            ir.blocks.len(),
+        );
+    }
+
+    #[test]
+    fn add_sub_lift() {
+        // 48 01 d8    = add rax, rbx
+        // 48 29 c8    = sub rax, rcx
+        // c3          = ret
+        let code = [0x48, 0x01, 0xd8, 0x48, 0x29, 0xc8, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        assert!(effects.iter().any(|e| e.opcode == Opcode::Add));
+        assert!(effects.iter().any(|e| e.opcode == Opcode::Sub));
+    }
+
+    #[test]
+    fn push_pop_lift() {
+        // 50       = push rax
+        // 58       = pop rax
+        // c3       = ret
+        let code = [0x50, 0x58, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        assert!(effects.iter().any(|e| e.opcode == Opcode::Store), "PUSH should emit Store");
+        assert!(effects.iter().any(|e| e.opcode == Opcode::Load), "POP should emit Load");
+    }
+
+    #[test]
+    fn nop_produces_no_effects() {
+        // 90    = nop
+        // c3    = ret
+        let code = [0x90, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        // Only the Return effect should be present (NOP emits nothing).
+        assert_eq!(
+            ir.blocks[0].effects.len(),
+            1,
+            "NOP should produce no effects",
+        );
+        assert_eq!(ir.blocks[0].effects[0].opcode, Opcode::Return);
+    }
+
+    #[test]
+    fn cmp_jne_produces_comparison() {
+        // 48 39 d8    = cmp rax, rbx
+        // 75 00       = jne +0 (falls through)
+        // c3          = ret
+        let code = [0x48, 0x39, 0xd8, 0x75, 0x00, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert!(ir.blocks.len() >= 1);
+        let effects = &ir.blocks[0].effects;
+        // CMP emits a Sub, Jcc emits CmpNe + CondBranch.
+        assert!(effects.iter().any(|e| e.opcode == Opcode::Sub));
+        assert!(effects.iter().any(|e| e.opcode == Opcode::CmpNe));
+        assert!(effects.iter().any(|e| e.opcode == Opcode::CondBranch));
+    }
+
+    #[test]
+    fn call_produces_call_effect() {
+        // e8 00 00 00 00 = call +0 (calls next instruction)
+        // c3             = ret
+        let code = [0xe8, 0x00, 0x00, 0x00, 0x00, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert!(ir.blocks.len() >= 1);
+        assert!(
+            ir.blocks[0]
+                .effects
+                .iter()
+                .any(|e| e.opcode == Opcode::Call),
+            "expected a Call effect",
+        );
+    }
+
+    #[test]
+    fn lea_produces_address_arithmetic() {
+        // 48 8d 04 d5 00 00 00 00 = lea rax, [rdx*8]
+        // c3                      = ret
+        let code = [0x48, 0x8d, 0x04, 0xd5, 0x00, 0x00, 0x00, 0x00, 0xc3];
+        let ir = decode_function(&code, 0x1000);
+        assert_eq!(ir.blocks.len(), 1);
+        let effects = &ir.blocks[0].effects;
+        // LEA should produce address computation (Mul for the scale).
+        assert!(
+            effects.iter().any(|e| e.opcode == Opcode::Mul),
+            "LEA [rdx*8] should include a Mul for the scale factor",
+        );
     }
 }

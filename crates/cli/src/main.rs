@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
     eprintln!("[3/4] Decoding from section '{}' (0x{:x}, {} bytes)...", section.name, base, code.len());
 
     // Step 4: Decode
-    let ir = retent_decode::decode_function(code, base, entry);
+    let ir = retent_decode::decode_function(code, base);
     eprintln!("       {} blocks, {} effects", ir.block_count(), ir.effect_count());
 
     // Print raw IR for now — full pipeline comes when decompile crate is wired
