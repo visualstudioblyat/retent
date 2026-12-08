@@ -225,12 +225,25 @@ impl CallAnalyzer {
     ) -> CallTarget {
         let target_value = call_eff.operands[0];
 
-        // Try to resolve the target as a constant address.
+        // Try to resolve the target as a constant address (direct call).
         if let Some(def) = self.value_defs.get(&target_value) {
             if def.opcode == Opcode::Const {
                 let addr = extract_const_u64(def);
                 let name = symbol_lookup(addr);
                 return CallTarget::Direct { address: addr, name };
+            }
+
+            // Indirect call through GOT: Load(Const(got_addr)) → call
+            // Pattern: v = *(got_addr); call v → resolve got_addr to import name
+            if def.opcode == Opcode::Load {
+                if let Some(addr_def) = self.value_defs.get(&def.operands[0]) {
+                    if addr_def.opcode == Opcode::Const {
+                        let got_addr = extract_const_u64(addr_def);
+                        if let Some(name) = symbol_lookup(got_addr) {
+                            return CallTarget::Direct { address: got_addr, name: Some(name) };
+                        }
+                    }
+                }
             }
         }
 
