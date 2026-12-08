@@ -188,7 +188,7 @@ fn build_params(
 
         // The var_id for this parameter: Arg effects encode the slot
         // in operands[0]. Find the matching Arg effect.
-        let var_id = find_arg_value(ctx.ir, slot + 1); // +1 because slot 0 is frame pointer
+        let var_id = find_arg_value(ctx.ir, slot); // Arg(0)=RDI=param0, Arg(5)=R9=param5
 
         let param = Param {
             name: String::new(), // Auto-named as arg0, arg1, ...

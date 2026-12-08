@@ -411,9 +411,9 @@ pub fn estimate_param_count(
     for eff in &entry.effects {
         if eff.opcode == Opcode::Arg {
             let arg_num = eff.operands[0];
-            // Skip the frame pointer (arg 0 in our convention).
-            if arg_num > 0 && arg_num <= max_possible {
-                max_arg_slot = max_arg_slot.max(arg_num);
+            // Arg(0)=RDI .. Arg(5)=R9 are real params. Arg(6)=RSP is not.
+            if arg_num < max_possible {
+                max_arg_slot = max_arg_slot.max(arg_num + 1);
             }
         }
     }
