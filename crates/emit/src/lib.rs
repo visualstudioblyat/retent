@@ -271,11 +271,15 @@ impl<'a> EmitCtx<'a> {
         then_body: &[Region],
         else_body: &[Region],
     ) {
+        // Skip empty if blocks entirely
+        if self.is_empty_body(then_body) && self.is_empty_body(else_body) {
+            return;
+        }
         self.line(&format!("if ({}) {{", self.fmt_expr(condition)));
         self.indent += 1;
         self.emit_regions(then_body);
         self.indent -= 1;
-        if else_body.is_empty() {
+        if else_body.is_empty() || self.is_empty_body(else_body) {
             self.line("}");
         } else {
             self.line("} else {");
@@ -284,6 +288,17 @@ impl<'a> EmitCtx<'a> {
             self.indent -= 1;
             self.line("}");
         }
+    }
+
+    fn is_empty_body(&self, regions: &[Region]) -> bool {
+        regions.is_empty() || regions.iter().all(|r| match r {
+            Region::Block(id) => {
+                let idx = *id as usize;
+                idx >= self.func.blocks.len() || self.func.blocks[idx].stmts.is_empty()
+            }
+            Region::Seq(inner) => self.is_empty_body(inner),
+            _ => false,
+        })
     }
 
     fn emit_while(&mut self, condition: &Expr, body: &[Region]) {
@@ -325,10 +340,17 @@ impl<'a> EmitCtx<'a> {
             }
             Statement::Store { addr, value, width } => {
                 let cast = width_to_ptr_type(*width);
+                let addr_text = self.fmt_expr(addr);
+                let needs_parens = matches!(addr, Expr::BinOp { .. } | Expr::UnOp { .. });
+                let addr_wrapped = if needs_parens {
+                    format!("({})", addr_text)
+                } else {
+                    addr_text
+                };
                 self.line(&format!(
                     "*({} *){} = {};",
                     cast,
-                    self.fmt_expr(addr),
+                    addr_wrapped,
                     self.fmt_expr(value),
                 ));
             }

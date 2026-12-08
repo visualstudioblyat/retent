@@ -213,7 +213,12 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
         Expr::Load { addr, width } => {
             let type_name = crate::width_to_ptr_type(*width);
             let addr_text = format_expr(addr);
-            format!("*({} *){}", type_name, addr_text)
+            let needs_parens = matches!(addr.as_ref(), Expr::BinOp { .. } | Expr::UnOp { .. });
+            if needs_parens {
+                format!("*({} *)({})", type_name, addr_text)
+            } else {
+                format!("*({} *){}", type_name, addr_text)
+            }
         }
 
         Expr::Cast { ty, expr } => {
