@@ -1650,4 +1650,314 @@ mod tests {
         let result = recovery.solve(&ir, &config, &|_| None);
         assert!(result.converged);
     }
+
+    // -----------------------------------------------------------------------
+    // Constraint-based type recovery tests
+    // -----------------------------------------------------------------------
+
+    fn make_store(id: ValueId, addr: ValueId, value: ValueId, width: u16) -> Effect {
+        Effect {
+            opcode: Opcode::Store,
+            width,
+            result: id,
+            operands: [addr, value],
+            origin: 0,
+            ..Default::default()
+        }
+    }
+
+    fn make_sign_extend(id: ValueId, source: ValueId, width: u16) -> Effect {
+        Effect {
+            opcode: Opcode::SignExtend,
+            width,
+            result: id,
+            operands: [source, 0],
+            origin: 0,
+            ..Default::default()
+        }
+    }
+
+    fn make_zero_extend(id: ValueId, source: ValueId, width: u16) -> Effect {
+        Effect {
+            opcode: Opcode::ZeroExtend,
+            width,
+            result: id,
+            operands: [source, 0],
+            origin: 0,
+            ..Default::default()
+        }
+    }
+
+    fn make_truncate(id: ValueId, source: ValueId, width: u16) -> Effect {
+        Effect {
+            opcode: Opcode::Truncate,
+            width,
+            result: id,
+            operands: [source, 0],
+            origin: 0,
+            ..Default::default()
+        }
+    }
+
+    fn make_call_with_reg(id: ValueId, target: ValueId, reg: u8) -> Effect {
+        Effect {
+            opcode: Opcode::Call,
+            width: 64,
+            result: id,
+            operands: [target, 0],
+            origin: 0,
+            reg,
+            ..Default::default()
+        }
+    }
+
+    fn make_effect_with_reg(opcode: Opcode, id: ValueId, op0: ValueId, op1: ValueId, width: u16, reg: u8) -> Effect {
+        Effect {
+            opcode,
+            width,
+            result: id,
+            operands: [op0, op1],
+            origin: 0,
+            reg,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lattice_meet_ptr_void_refines_to_ptr_concrete() {
+        let mut info = TypeInfo {
+            ty: CType::Ptr(Box::new(CType::Void)),
+            confidence: TypeConfidence::Heuristic,
+            refined: true,
+        };
+        assert!(info.refine(CType::Ptr(Box::new(CType::Char)), TypeConfidence::Heuristic));
+        assert_eq!(info.ty, CType::Ptr(Box::new(CType::Char)));
+    }
+
+    #[test]
+    fn lattice_meet_unsigned_refines_to_signed() {
+        let mut info = TypeInfo {
+            ty: CType::U32,
+            confidence: TypeConfidence::Heuristic,
+            refined: true,
+        };
+        assert!(info.refine(CType::I32, TypeConfidence::Heuristic));
+        assert_eq!(info.ty, CType::I32);
+    }
+
+    #[test]
+    fn lattice_meet_does_not_widen() {
+        let mut info = TypeInfo {
+            ty: CType::Ptr(Box::new(CType::Char)),
+            confidence: TypeConfidence::Heuristic,
+            refined: true,
+        };
+        // Trying to refine Ptr(Char) back to Ptr(Void) should fail.
+        assert!(!info.refine(CType::Ptr(Box::new(CType::Void)), TypeConfidence::Heuristic));
+        assert_eq!(info.ty, CType::Ptr(Box::new(CType::Char)));
+    }
+
+    #[test]
+    fn constraint_deref_propagation() {
+        // Ptr(Char) → Load → result should be Char.
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    // v0 = Const(0x601000) — a pointer
+                    make_const(0, 0x601000, 64),
+                    // v1 = Load(v0, 8-bit)
+                    make_load(1, 0, 8),
+                ],
+                successors: vec![],
+                ..Default::default()
+            }],
+        };
+        let config = TypeRecoveryConfig::default();
+        let mut recovery = TypeRecovery::new(&ir, &config);
+        let result = recovery.solve(&ir, &config, &|_| None);
+
+        assert!(result.converged);
+        // v0 should be Ptr(something).
+        assert!(result.types[&0].ty.is_pointer());
+    }
+
+    #[test]
+    fn constraint_store_addr_of() {
+        // Store(addr, value) where value is I32 → addr should be Ptr(I32).
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    // v0 = Const(0x601000)
+                    make_const(0, 0x601000, 64),
+                    // v1 = Const(-1) — signed 32-bit
+                    make_const(1, -1, 32),
+                    // Store(v0, v1, 32)
+                    make_store(2, 0, 1, 32),
+                ],
+                successors: vec![],
+                ..Default::default()
+            }],
+        };
+        let config = TypeRecoveryConfig::default();
+        let mut recovery = TypeRecovery::new(&ir, &config);
+        let result = recovery.solve(&ir, &config, &|_| None);
+
+        assert!(result.converged);
+        // v0 (address) should be Ptr(I32) since we stored an I32 there.
+        assert_eq!(result.types[&0].ty, CType::Ptr(Box::new(CType::I32)));
+    }
+
+    #[test]
+    fn sign_extend_propagates_signedness() {
+        // v0 = Const(5, 32)
+        // v1 = SignExtend(v0, 64) → v0 should be I32, v1 should be I64.
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    make_const(0, 5, 32),
+                    make_sign_extend(1, 0, 64),
+                ],
+                successors: vec![],
+                ..Default::default()
+            }],
+        };
+        let config = TypeRecoveryConfig::default();
+        let mut recovery = TypeRecovery::new(&ir, &config);
+        let result = recovery.solve(&ir, &config, &|_| None);
+
+        assert!(result.converged);
+        assert_eq!(result.types[&0].ty, CType::I32);
+        assert_eq!(result.types[&1].ty, CType::I64);
+    }
+
+    #[test]
+    fn zero_extend_propagates_unsigned() {
+        // v0 = Unknown(32)
+        // v1 = ZeroExtend(v0, 64) → v0 should be U32.
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    Effect {
+                        opcode: Opcode::Arg,
+                        width: 32,
+                        result: 0,
+                        operands: [0, 0],
+                        origin: 0,
+                        ..Default::default()
+                    },
+                    make_zero_extend(1, 0, 64),
+                ],
+                successors: vec![],
+                ..Default::default()
+            }],
+        };
+        let config = TypeRecoveryConfig::default();
+        let mut recovery = TypeRecovery::new(&ir, &config);
+        let result = recovery.solve(&ir, &config, &|_| None);
+
+        assert!(result.converged);
+        assert_eq!(result.types[&0].ty, CType::U32);
+        assert_eq!(result.types[&1].ty, CType::U64);
+    }
+
+    #[test]
+    fn pointer_arithmetic_forward_propagation() {
+        // v0 = Ptr (from constant in pointer range)
+        // v1 = Const(8)
+        // v2 = Add(v0, v1) → v2 should be Ptr.
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    make_const(0, 0x601000, 64),
+                    make_const(1, 8, 64),
+                    make_add(2, 0, 1, 64),
+                ],
+                successors: vec![],
+                ..Default::default()
+            }],
+        };
+        let config = TypeRecoveryConfig::default();
+        let mut recovery = TypeRecovery::new(&ir, &config);
+        let result = recovery.solve(&ir, &config, &|_| None);
+
+        assert!(result.converged);
+        assert!(result.types[&0].ty.is_pointer());
+        assert!(result.types[&2].ty.is_pointer());
+    }
+
+    #[test]
+    fn constraint_graph_indexed_lookup() {
+        let mut graph = ConstraintGraph::new();
+        graph.add(TypeConstraint::Signed { value: 42 });
+        graph.add(TypeConstraint::Equal { a: 42, b: 99 });
+        graph.add(TypeConstraint::Fixed { value: 99, ty: CType::I32, confidence: TypeConfidence::Convention });
+
+        // Value 42 should be mentioned in 2 constraints.
+        assert_eq!(graph.constraints_for(42).len(), 2);
+        // Value 99 should be mentioned in 2 constraints.
+        assert_eq!(graph.constraints_for(99).len(), 2);
+        // Some other value should have no constraints.
+        assert_eq!(graph.constraints_for(0).len(), 0);
+    }
+
+    #[test]
+    fn call_arg_type_propagation_via_known_sig() {
+        // Simulate: v0 = Const(0x401000); v1 (tagged RDI) = arg value; call strlen(v1)
+        // → v1 should become Ptr(Char) from strlen's signature.
+        let strlen_addr = 0x401000u64;
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    // v0 = target address (strlen)
+                    make_const(0, strlen_addr as i64, 64),
+                    // v1 = some value tagged as RDI (argument 0)
+                    make_effect_with_reg(Opcode::Arg, 1, 1, 0, 64, retent_ir::reg::RDI),
+                    // v2 = call strlen
+                    Effect {
+                        opcode: Opcode::Call,
+                        width: 64,
+                        result: 2,
+                        operands: [0, 0],
+                        origin: 0,
+                        ..Default::default()
+                    },
+                ],
+                successors: vec![],
+                ..Default::default()
+            }],
+        };
+        let config = TypeRecoveryConfig::default();
+        let mut recovery = TypeRecovery::new(&ir, &config);
+        let result = recovery.solve(&ir, &config, &|addr| {
+            if addr == strlen_addr {
+                Some("strlen".to_owned())
+            } else {
+                None
+            }
+        });
+
+        assert!(result.converged);
+        // v1 (the argument) should be Ptr(Char) from strlen's signature.
+        assert_eq!(result.types[&1].ty, CType::Ptr(Box::new(CType::Char)));
+        // v2 (the return) should be U64 from strlen's return type.
+        assert_eq!(result.types[&2].ty, CType::U64);
+    }
 }
