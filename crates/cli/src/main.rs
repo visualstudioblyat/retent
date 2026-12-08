@@ -117,8 +117,6 @@ fn real_main() -> anyhow::Result<()> {
         result.inner.params.len(), result.inner.locals.len(), result.inner.blocks.len());
 
     // 7b. Resolve global data symbols (stdout, stderr, optarg, etc.)
-    // The plt_map contains both PLT stubs (functions) and GOT/COPY entries (data).
-    // When a Load from a known address appears, replace it with the symbol name.
     let plt_map = &binary.plt_map;
     retent_decompile::condense::resolve_global_names(&mut result.inner, &|addr| {
         plt_map.get(&addr).cloned()

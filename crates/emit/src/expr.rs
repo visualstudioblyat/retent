@@ -180,6 +180,13 @@ pub fn format_expr(expr: &Expr) -> String {
 }
 
 fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
+    format_expr_depth(expr, parent_prec, 0)
+}
+
+fn format_expr_depth(expr: &Expr, parent_prec: u8, depth: u32) -> String {
+    if depth > 64 {
+        return "/* deep */".to_string();
+    }
     match expr {
         Expr::Var(id) => {
             // Variable names are resolved by the EmitCtx, but when
@@ -193,10 +200,10 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
 
         Expr::BinOp { op, lhs, rhs } => {
             let prec = binop_precedence(*op);
-            let left = format_expr_prec(lhs, prec);
+            let left = format_expr_depth(lhs, prec, depth + 1);
             // Right operand needs prec+1 for left-associative ops to
             // force parenthesization of `a - (b - c)`.
-            let right = format_expr_prec(rhs, prec + 1);
+            let right = format_expr_depth(rhs, prec + 1, depth + 1);
             let text = format!("{} {} {}", left, binop_text(*op), right);
             if prec < parent_prec {
                 format!("({})", text)
@@ -206,7 +213,7 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
         }
 
         Expr::UnOp { op, operand } => {
-            let inner = format_expr_prec(operand, 13); // unary is high precedence
+            let inner = format_expr_depth(operand, 13, depth + 1); // unary is high precedence
             format!("{}{}", unop_text(*op), inner)
         }
 
@@ -222,32 +229,32 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
         }
 
         Expr::Cast { ty, expr } => {
-            let inner = format_expr_prec(expr, 13);
+            let inner = format_expr_depth(expr, 13, depth + 1);
             format!("({}){}", crate::format_ctype(ty), inner)
         }
 
         Expr::Deref(inner) => {
-            let text = format_expr_prec(inner, 13);
+            let text = format_expr_depth(inner, 13, depth + 1);
             format!("*{}", text)
         }
 
         Expr::AddrOf(inner) => {
-            let text = format_expr_prec(inner, 13);
+            let text = format_expr_depth(inner, 13, depth + 1);
             format!("&{}", text)
         }
 
         Expr::Field { base, field } => {
-            let base_text = format_expr_prec(base, 14);
+            let base_text = format_expr_depth(base, 14, depth + 1);
             format!("{}.{}", base_text, field)
         }
 
         Expr::Arrow { base, field } => {
-            let base_text = format_expr_prec(base, 14);
+            let base_text = format_expr_depth(base, 14, depth + 1);
             format!("{}->{}", base_text, field)
         }
 
         Expr::Index { base, index } => {
-            let base_text = format_expr_prec(base, 14);
+            let base_text = format_expr_depth(base, 14, depth + 1);
             let idx_text = format_expr(index);
             format!("{}[{}]", base_text, idx_text)
         }
@@ -262,7 +269,7 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
             then_val,
             else_val,
         } => {
-            let c = format_expr_prec(cond, 2);
+            let c = format_expr_depth(cond, 2, depth + 1);
             let t = format_expr(then_val);
             let e = format_expr(else_val);
             let text = format!("{} ? {} : {}", c, t, e);
@@ -327,12 +334,17 @@ fn format_constant(value: u64, width: u16) -> String {
 /// Replace all `Var(id)` in an expression with the given name.
 /// Used by the emitter to substitute variable names before formatting.
 pub fn substitute_names(expr: &Expr, namer: &dyn Fn(VarId) -> String) -> String {
+    sub_names_depth(expr, namer, 0)
+}
+
+fn sub_names_depth(expr: &Expr, namer: &dyn Fn(VarId) -> String, depth: u32) -> String {
+    if depth > 64 { return "/* deep */".to_string(); }
     match expr {
         Expr::Var(id) => namer(*id),
         Expr::Const(v, w) => format_constant(*v, *w),
         Expr::BinOp { op, lhs, rhs } => {
-            let l = substitute_names(lhs, namer);
-            let r = substitute_names(rhs, namer);
+            let l = sub_names_depth(lhs, namer, depth + 1);
+            let r = sub_names_depth(rhs, namer, depth + 1);
             let prec = binop_precedence(*op);
             // Simple parenthesization: wrap children that are binops with
             // lower precedence.
@@ -341,41 +353,41 @@ pub fn substitute_names(expr: &Expr, namer: &dyn Fn(VarId) -> String) -> String 
             format!("{} {} {}", l, binop_text(*op), r)
         }
         Expr::UnOp { op, operand } => {
-            let inner = substitute_names(operand, namer);
+            let inner = sub_names_depth(operand, namer, depth + 1);
             format!("{}{}", unop_text(*op), inner)
         }
         Expr::Load { addr, width } => {
             let type_name = crate::width_to_ptr_type(*width);
-            let a = substitute_names(addr, namer);
+            let a = sub_names_depth(addr, namer, depth + 1);
             format!("*({} *){}", type_name, a)
         }
         Expr::Cast { ty, expr } => {
-            let inner = substitute_names(expr, namer);
+            let inner = sub_names_depth(expr, namer, depth + 1);
             format!("({}){}", crate::format_ctype(ty), inner)
         }
         Expr::Deref(inner) => {
-            let text = substitute_names(inner, namer);
+            let text = sub_names_depth(inner, namer, depth + 1);
             format!("*{}", text)
         }
         Expr::AddrOf(inner) => {
-            let text = substitute_names(inner, namer);
+            let text = sub_names_depth(inner, namer, depth + 1);
             format!("&{}", text)
         }
         Expr::Field { base, field } => {
-            let b = substitute_names(base, namer);
+            let b = sub_names_depth(base, namer, depth + 1);
             format!("{}.{}", b, field)
         }
         Expr::Arrow { base, field } => {
-            let b = substitute_names(base, namer);
+            let b = sub_names_depth(base, namer, depth + 1);
             format!("{}->{}", b, field)
         }
         Expr::Index { base, index } => {
-            let b = substitute_names(base, namer);
-            let i = substitute_names(index, namer);
+            let b = sub_names_depth(base, namer, depth + 1);
+            let i = sub_names_depth(index, namer, depth + 1);
             format!("{}[{}]", b, i)
         }
         Expr::Call { name, args } => {
-            let a: Vec<String> = args.iter().map(|a| substitute_names(a, namer)).collect();
+            let a: Vec<String> = args.iter().map(|a| sub_names_depth(a, namer, depth + 1)).collect();
             format!("{}({})", name, a.join(", "))
         }
         Expr::Ternary {
@@ -383,9 +395,9 @@ pub fn substitute_names(expr: &Expr, namer: &dyn Fn(VarId) -> String) -> String 
             then_val,
             else_val,
         } => {
-            let c = substitute_names(cond, namer);
-            let t = substitute_names(then_val, namer);
-            let e = substitute_names(else_val, namer);
+            let c = sub_names_depth(cond, namer, depth + 1);
+            let t = sub_names_depth(then_val, namer, depth + 1);
+            let e = sub_names_depth(else_val, namer, depth + 1);
             format!("{} ? {} : {}", c, t, e)
         }
         Expr::Raw(text) => text.clone(),
