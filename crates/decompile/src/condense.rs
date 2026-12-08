@@ -435,13 +435,28 @@ fn fold_single_use(func: &mut SsaFunction) {
         count_reads_in_terminator(&block.terminator, &mut use_count);
     }
 
-    // Build a map from VarId → defining Expr, only for single-use vars
-    // whose defining expression is shallow enough to inline safely.
+    // Build a map from VarId → defining Expr for vars that should be inlined.
+    // Single-use vars are always inlined (if shallow enough).
+    // Multi-use vars with "cheap" expressions (Arrow, Field, Var, Const, Load)
+    // are also inlined — `arg0->field_a8` is always more readable than
+    // `tmp_107`, even when used in multiple places. This mirrors the
+    // propagation pass's `is_cheap` logic and catches Arrow expressions
+    // that were connected through phi elimination after propagation ran.
     let mut defs: HashMap<VarId, Expr> = HashMap::new();
     for block in &func.blocks {
         for stmt in &block.stmts {
             if let Statement::Assign { dst, expr } = stmt {
-                if use_count.get(dst).copied().unwrap_or(0) == 1
+                let uses = use_count.get(dst).copied().unwrap_or(0);
+                let cheap = matches!(
+                    expr,
+                    Expr::Var(_)
+                        | Expr::Const(..)
+                        | Expr::Raw(_)
+                        | Expr::Load { .. }
+                        | Expr::Arrow { .. }
+                        | Expr::Field { .. }
+                );
+                if (uses == 1 || (uses > 0 && cheap))
                     && expr_depth(expr) < MAX_FOLD_DEPTH
                 {
                     defs.insert(*dst, expr.clone());
@@ -977,6 +992,18 @@ fn resolve_globals_in_stmt(stmt: &mut Statement, resolve_name: &dyn Fn(u64) -> O
     match stmt {
         Statement::Assign { expr, .. } => resolve_globals_in_expr(expr, resolve_name),
         Statement::Store { addr, value, .. } => {
+            // Direct address references: Store to Const(addr) → resolve to global name.
+            // This handles cases like `*(uint8_t *)0x31310 = 1` → `g_31310 = 1`
+            // which aren't through GOT loads.
+            if let Expr::Const(addr_val, _) = addr {
+                if let Some(name) = resolve_name(*addr_val) {
+                    *addr = Expr::Raw(name);
+                } else if *addr_val > 0x10000 {
+                    // Synthetic name for data-section globals without symbols.
+                    // Storing to a high constant address is always a global variable.
+                    *addr = Expr::Raw(format!("g_{:x}", addr_val));
+                }
+            }
             resolve_globals_in_expr(addr, resolve_name);
             resolve_globals_in_expr(value, resolve_name);
         }
