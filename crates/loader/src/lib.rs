@@ -440,6 +440,27 @@ impl Binary {
             .iter()
             .any(|s| s.executable && addr >= s.address && addr < s.address + s.mem_size)
     }
+
+    /// Read a null-terminated UTF-8 string at a virtual address.
+    /// Returns None if the address isn't in a readable section or isn't valid UTF-8.
+    pub fn read_cstring(&self, addr: Address, file_bytes: &[u8]) -> Option<String> {
+        let section = self.sections.iter().find(|s| {
+            addr >= s.address && addr < s.address + s.file_size
+        })?;
+        let offset = section.file_offset + (addr - section.address);
+        let start = offset as usize;
+        if start >= file_bytes.len() { return None; }
+        let remaining = &file_bytes[start..];
+        let end = remaining.iter().position(|&b| b == 0).unwrap_or(remaining.len().min(256));
+        let bytes = &remaining[..end];
+        if bytes.is_empty() || bytes.len() > 200 { return None; }
+        let s = std::str::from_utf8(bytes).ok()?;
+        if s.chars().all(|c| c.is_ascii_graphic() || c == ' ' || c == '\t') {
+            Some(s.to_string())
+        } else {
+            None
+        }
+    }
 }
 
 fn build_plt_map(obj: &object::File<'_>, sections: &[Section]) -> std::collections::HashMap<u64, String> {

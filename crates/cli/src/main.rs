@@ -70,9 +70,62 @@ fn real_main() -> anyhow::Result<()> {
     eprintln!("[decompile] {} params, {} locals, {} blocks",
         result.inner.params.len(), result.inner.locals.len(), result.inner.blocks.len());
 
-    // 8. Emit C
-    let c_output = retent_emit::emit_c(&result.inner);
+    // 8. Resolve string literals — replace Const(addr) with "string" in call args
+    let mut func = result.inner;
+    resolve_strings(&mut func, &binary, &file_bytes);
+
+    // 9. Emit C
+    let c_output = retent_emit::emit_c(&func);
     println!("{}", c_output);
 
     Ok(())
+}
+
+fn resolve_strings(func: &mut retent_emit::SsaFunction, binary: &retent_loader::Binary, file_bytes: &[u8]) {
+    for block in &mut func.blocks {
+        for stmt in &mut block.stmts {
+            resolve_strings_in_stmt(stmt, binary, file_bytes);
+        }
+    }
+}
+
+fn resolve_strings_in_stmt(stmt: &mut retent_emit::Statement, binary: &retent_loader::Binary, file_bytes: &[u8]) {
+    match stmt {
+        retent_emit::Statement::Call { args, .. } => {
+            for arg in args.iter_mut() {
+                resolve_strings_in_expr(arg, binary, file_bytes);
+            }
+        }
+        retent_emit::Statement::Assign { expr, .. } => {
+            resolve_strings_in_expr(expr, binary, file_bytes);
+        }
+        retent_emit::Statement::Store { value, .. } => {
+            resolve_strings_in_expr(value, binary, file_bytes);
+        }
+        _ => {}
+    }
+}
+
+fn resolve_strings_in_expr(expr: &mut retent_emit::Expr, binary: &retent_loader::Binary, file_bytes: &[u8]) {
+    match expr {
+        retent_emit::Expr::Const(val, _width) => {
+            let addr = *val as u64;
+            if addr > 0x1000 {
+                if let Some(s) = binary.read_cstring(addr, file_bytes) {
+                    *expr = retent_emit::Expr::Raw(format!("\"{}\"", s));
+                }
+            }
+        }
+        retent_emit::Expr::BinOp { lhs, rhs, .. } => {
+            resolve_strings_in_expr(lhs, binary, file_bytes);
+            resolve_strings_in_expr(rhs, binary, file_bytes);
+        }
+        retent_emit::Expr::UnOp { operand, .. } => {
+            resolve_strings_in_expr(operand, binary, file_bytes);
+        }
+        retent_emit::Expr::Load { addr, .. } => {
+            resolve_strings_in_expr(addr, binary, file_bytes);
+        }
+        _ => {}
+    }
 }
