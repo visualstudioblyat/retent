@@ -369,8 +369,18 @@ fn apply_substitutions(
         let mut new_stmts: Vec<Statement> = Vec::with_capacity(block.stmts.len());
 
         for stmt in std::mem::take(&mut block.stmts) {
-            // Should we drop this statement because it was a def we inlined?
+            // Was this def inlined? If so, handle carefully:
+            // - Assign with no side effects: drop entirely
+            // - Call whose result was inlined: keep call, drop result assignment
             if should_remove_stmt(&stmt, inlinable, &call_vars) {
+                // Preserve calls for side effects even when result is inlined
+                if let Statement::Call { result: Some(_), target, args } = &stmt {
+                    new_stmts.push(Statement::Call {
+                        result: None,
+                        target: target.clone(),
+                        args: args.clone(),
+                    });
+                }
                 any_changed = true;
                 continue;
             }
