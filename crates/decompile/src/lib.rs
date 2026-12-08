@@ -148,29 +148,15 @@ fn build_function(
     let blocks = build_blocks(ctx);
 
     // Collect all ValueIds from phi nodes and ensure they're declared as locals.
-    let declared: std::collections::HashSet<u32> = locals.iter().map(|l| l.id).collect();
+    let mut declared: std::collections::HashSet<u32> = locals.iter().map(|l| l.id).collect();
     let param_ids: std::collections::HashSet<u32> = params.iter()
         .filter_map(|p| p.var_id)
         .collect();
     for phis in &ctx.ssa.phis {
         for phi in phis {
-            // Declare phi result
-            if !declared.contains(&phi.result) && !param_ids.contains(&phi.result) {
-                locals.push(Local {
-                    id: phi.result,
-                    name: None,
-                    ty: CType::U64,
-                    source: LocalSource::Synthetic,
-                    initial_value: None,
-                });
-                local_meta.push(crate::function::LocalMeta {
-                    confidence: crate::function::TypeConfidence::Default,
-                    from_phi: true,
-                });
-            }
-            // Declare phi operands
-            for &(_, val) in &phi.operands {
+            for &val in std::iter::once(&phi.result).chain(phi.operands.iter().map(|(_, v)| v)) {
                 if val != 0 && !declared.contains(&val) && !param_ids.contains(&val) {
+                    declared.insert(val);
                     locals.push(Local {
                         id: val,
                         name: None,
