@@ -29,6 +29,7 @@ pub fn condense_with_strings_and_frame(
     }
     fold_single_use(func);
     resolve_string_constants(func, resolve_string);
+    detect_varargs(func);
     suppress_canary(func);
     suppress_prologue_epilogue(func);
     eliminate_dead_stmts(func);
@@ -496,6 +497,80 @@ fn substitute_terminator(
 // ---------------------------------------------------------------------------
 // Pass 2: Suppress stack canary load/check/fail
 // ---------------------------------------------------------------------------
+
+/// Detect the x86-64 SysV varargs prologue pattern and replace with va_start.
+///
+/// Pattern: stores of constants 24 (gp_offset) and 48 (fp_offset) to stack,
+/// plus register saves for rcx/r8/r9, plus SSE saves guarded by al test.
+/// Reference: SysV x86-64 ABI, section 3.5.7 (Variable Argument Lists).
+fn detect_varargs(func: &mut SsaFunction) {
+    // Look for the gp_offset and fp_offset stores: Const(24) and Const(48).
+    let mut has_gp_offset = false;
+    let mut has_fp_offset = false;
+    let mut has_sse_guard = false; // if (al != 0) { SSE saves }
+    let mut vararg_stmts: HashSet<usize> = HashSet::new(); // indices to remove
+
+    for block in &func.blocks {
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            if let Statement::Store { value, width, .. } = stmt {
+                // gp_offset = 24 (0x18) stored as uint32_t
+                if *width == 32 {
+                    if let Expr::Const(24, _) = value {
+                        has_gp_offset = true;
+                    }
+                    if let Expr::Const(48, _) = value {
+                        has_fp_offset = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_gp_offset || !has_fp_offset {
+        return; // Not a varargs function.
+    }
+
+    // It's varargs. Remove all the va_start setup stores and replace with a comment.
+    // Remove: gp_offset store, fp_offset store, overflow_arg_area store,
+    //         reg_save_area store, the first 3 register saves (rcx, r8, r9),
+    //         and the SSE save block.
+    for block in &mut func.blocks {
+        let mut keep = Vec::new();
+        let mut removed_count = 0;
+        for stmt in std::mem::take(&mut block.stmts) {
+            let suppress = match &stmt {
+                // Remove stores of 24 and 48 (gp_offset, fp_offset).
+                Statement::Store { value: Expr::Const(24, _), width: 32, .. } => true,
+                Statement::Store { value: Expr::Const(48, _), width: 32, .. } => true,
+                // Remove stores of rsp + 8 (overflow_arg_area) — value contains Add(rsp, 8).
+                Statement::Store { value, width: 64, .. } => {
+                    if let Expr::BinOp { op: BinOp::Add, rhs, .. } = value {
+                        matches!(rhs.as_ref(), Expr::Const(8, _))
+                    } else {
+                        false
+                    }
+                }
+                // Remove opaque comments (SSE saves).
+                Statement::Comment(s) if s.contains("opaque") => true,
+                _ => false,
+            };
+            if suppress {
+                removed_count += 1;
+            } else {
+                keep.push(stmt);
+            }
+        }
+        if removed_count > 0 && block.stmts.is_empty() {
+            // Only add the comment to the first block that had removals.
+            keep.insert(0, Statement::Comment("va_start(ap, ...)".to_string()));
+        }
+        block.stmts = keep;
+    }
+
+    // Also remove the register saves for arg3-arg5 (they go into the save area).
+    // These are stores of arg3/arg4/arg5 that happen before the gp_offset store.
+    // For now, keep them — they're useful context. The condense fold may inline them.
+}
 
 /// Remove the stack canary pattern:
 ///   - Load from constant 40 (fs:0x28 — canary load)
