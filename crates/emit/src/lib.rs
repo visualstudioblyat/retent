@@ -185,10 +185,10 @@ impl<'a> EmitCtx<'a> {
             return;
         }
 
-        // The iterative DFS in structure_cfg handles large functions fine.
-        // Only fall back to flat blocks for extremely large functions (>5000 blocks)
-        // where structuring time would dominate.
-        if self.func.blocks.len() > 5000 {
+        // Fall back to flat blocks for large functions to avoid stack overflow
+        // in recursive region emission. The structurer creates deeply nested
+        // Region trees that overflow even a 64MB stack on 200+ block functions.
+        if self.func.blocks.len() > 100 {
             self.emit_flat_blocks();
         } else {
             let regions = structure_cfg(self.func);

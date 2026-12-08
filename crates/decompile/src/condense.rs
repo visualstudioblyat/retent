@@ -313,6 +313,32 @@ fn resolve_consts_in_expr(expr: &mut Expr, resolve: &dyn Fn(u64) -> Option<Strin
 
 /// If `vN = expr` and vN is used exactly once (as an address in a Store/Load,
 /// or in another Assign), inline `expr` at the use site and delete the def.
+const MAX_FOLD_DEPTH: u32 = 20;
+
+fn expr_depth(expr: &Expr) -> u32 {
+    match expr {
+        Expr::BinOp { lhs, rhs, .. } => 1 + expr_depth(lhs).max(expr_depth(rhs)),
+        Expr::UnOp { operand, .. } | Expr::Deref(operand) | Expr::AddrOf(operand) => 1 + expr_depth(operand),
+        Expr::Load { addr, .. } => 1 + expr_depth(addr),
+        Expr::Cast { expr: e, .. } => 1 + expr_depth(e),
+        Expr::Index { base, index } => 1 + expr_depth(base).max(expr_depth(index)),
+        Expr::Ternary { cond, then_val, else_val } => {
+            1 + expr_depth(cond).max(expr_depth(then_val)).max(expr_depth(else_val))
+        }
+        _ => 0,
+    }
+}
+
+fn stmt_max_depth(stmt: &Statement) -> u32 {
+    match stmt {
+        Statement::Assign { expr, .. } => expr_depth(expr),
+        Statement::Store { addr, value, .. } => expr_depth(addr).max(expr_depth(value)),
+        Statement::Call { args, .. } => args.iter().map(|a| expr_depth(a)).max().unwrap_or(0),
+        Statement::Return(Some(e)) => expr_depth(e),
+        _ => 0,
+    }
+}
+
 fn fold_single_use(func: &mut SsaFunction) {
     // Count how many times each VarId is READ across all blocks.
     let mut use_count: HashMap<VarId, usize> = HashMap::new();
@@ -323,12 +349,15 @@ fn fold_single_use(func: &mut SsaFunction) {
         count_reads_in_terminator(&block.terminator, &mut use_count);
     }
 
-    // Build a map from VarId → defining Expr, only for single-use vars.
+    // Build a map from VarId → defining Expr, only for single-use vars
+    // whose defining expression is shallow enough to inline safely.
     let mut defs: HashMap<VarId, Expr> = HashMap::new();
     for block in &func.blocks {
         for stmt in &block.stmts {
             if let Statement::Assign { dst, expr } = stmt {
-                if use_count.get(dst).copied().unwrap_or(0) == 1 {
+                if use_count.get(dst).copied().unwrap_or(0) == 1
+                    && expr_depth(expr) < MAX_FOLD_DEPTH
+                {
                     defs.insert(*dst, expr.clone());
                 }
             }
@@ -343,17 +372,48 @@ fn fold_single_use(func: &mut SsaFunction) {
     for block in &mut func.blocks {
         let mut new_stmts = Vec::with_capacity(block.stmts.len());
         for stmt in std::mem::take(&mut block.stmts) {
-            // Skip the definition of a folded var.
             if let Statement::Assign { dst, .. } = &stmt {
                 if defs.contains_key(dst) {
-                    continue;
+                    continue; // Remove the definition — it's been inlined.
                 }
             }
-            // Substitute in remaining statements.
-            new_stmts.push(substitute_stmt(stmt, &defs));
+            let substituted = substitute_stmt(stmt.clone(), &defs);
+            if stmt_max_depth(&substituted) > MAX_FOLD_DEPTH {
+                new_stmts.push(stmt); // Too deep after substitution — keep original.
+            } else {
+                new_stmts.push(substituted);
+            }
         }
         block.stmts = new_stmts;
         block.terminator = substitute_terminator(block.terminator.clone(), &defs);
+    }
+}
+
+fn stmt_references_var(stmt: &Statement, var: VarId) -> bool {
+    match stmt {
+        Statement::Assign { expr, .. } => expr_references_var(expr, var),
+        Statement::Store { addr, value, .. } => expr_references_var(addr, var) || expr_references_var(value, var),
+        Statement::Call { args, target, .. } => {
+            args.iter().any(|a| expr_references_var(a, var))
+                || matches!(target, CallTarget::Indirect(e) if expr_references_var(e, var))
+        }
+        Statement::Return(Some(e)) => expr_references_var(e, var),
+        _ => false,
+    }
+}
+
+fn expr_references_var(expr: &Expr, var: VarId) -> bool {
+    match expr {
+        Expr::Var(id) => *id == var,
+        Expr::BinOp { lhs, rhs, .. } => expr_references_var(lhs, var) || expr_references_var(rhs, var),
+        Expr::UnOp { operand, .. } | Expr::Deref(operand) | Expr::AddrOf(operand) => expr_references_var(operand, var),
+        Expr::Load { addr, .. } => expr_references_var(addr, var),
+        Expr::Cast { expr: e, .. } => expr_references_var(e, var),
+        Expr::Index { base, index } => expr_references_var(base, var) || expr_references_var(index, var),
+        Expr::Ternary { cond, then_val, else_val } => {
+            expr_references_var(cond, var) || expr_references_var(then_val, var) || expr_references_var(else_val, var)
+        }
+        _ => false,
     }
 }
 

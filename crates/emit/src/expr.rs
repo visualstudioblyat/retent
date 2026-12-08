@@ -184,7 +184,7 @@ fn format_expr_prec(expr: &Expr, parent_prec: u8) -> String {
 }
 
 fn format_expr_depth(expr: &Expr, parent_prec: u8, depth: u32) -> String {
-    if depth > 64 {
+    if depth > 20 {
         return "/* deep */".to_string();
     }
     match expr {
@@ -338,7 +338,7 @@ pub fn substitute_names(expr: &Expr, namer: &dyn Fn(VarId) -> String) -> String 
 }
 
 fn sub_names_depth(expr: &Expr, namer: &dyn Fn(VarId) -> String, depth: u32) -> String {
-    if depth > 64 { return "/* deep */".to_string(); }
+    if depth > 20 { return "/* deep */".to_string(); }
     match expr {
         Expr::Var(id) => namer(*id),
         Expr::Const(v, w) => format_constant(*v, *w),

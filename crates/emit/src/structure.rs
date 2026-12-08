@@ -26,7 +26,7 @@ use crate::types::{SsaBlock, SsaFunction, Terminator};
 
 /// A region of structured control flow. The emitter walks this tree
 /// to produce indented C text.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Region {
     /// Emit the body of a single basic block (no terminator — that's
     /// encoded in the region structure).
@@ -99,6 +99,7 @@ pub fn reduce_gotos(regions: Vec<Region>) -> Vec<Region> {
         result = pass_remove_goto_to_next(result);
         result = pass_simplify_if_goto_fallthrough(result);
         result = pass_condition_inversion(result);
+        result = pass_remove_trailing_goto_in_if(result);
         result = pass_recurse_reduce(result);
         let after_len = count_gotos(&result);
         if after_len >= before_len {
@@ -986,31 +987,260 @@ fn pass_condition_inversion(regions: Vec<Region>) -> Vec<Region> {
     result
 }
 
-/// Recursively apply goto reduction to nested regions.
-fn pass_recurse_reduce(regions: Vec<Region>) -> Vec<Region> {
-    regions.into_iter().map(|region| match region {
+/// Pass 4: Remove trailing gotos from if-bodies when the target follows
+/// the if statement.
+///
+/// Pattern: `if (!c) { ...; goto L; } L:` -> `if (!c) { ...; }`
+///
+/// This catches gotos that ended up inside nested if-bodies after condition
+/// inversion. The trailing goto is redundant because control falls through
+/// to the label after the if block.
+fn pass_remove_trailing_goto_in_if(regions: Vec<Region>) -> Vec<Region> {
+    let mut result = Vec::with_capacity(regions.len());
+    for i in 0..regions.len() {
+        if let Region::IfThenElse { condition, then_body, else_body } = &regions[i] {
+            // Find the label(s) that immediately follow this if statement.
+            let next_labels = collect_next_labels(&regions, i + 1);
+
+            let new_then = strip_trailing_goto(then_body, &next_labels);
+            let new_else = strip_trailing_goto(else_body, &next_labels);
+
+            if new_then != *then_body || new_else != *else_body {
+                result.push(Region::IfThenElse {
+                    condition: condition.clone(),
+                    then_body: new_then,
+                    else_body: new_else,
+                });
+                continue;
+            }
+        }
+        result.push(regions[i].clone());
+    }
+    result
+}
+
+/// Collect label IDs that appear in the region list at and after `start_pos`,
+/// stopping at the first non-label, non-block region.
+fn collect_next_labels(regions: &[Region], start_pos: usize) -> HashSet<BlockId> {
+    let mut labels = HashSet::new();
+    for j in start_pos..regions.len() {
+        match &regions[j] {
+            Region::Label(id) => { labels.insert(*id); }
+            Region::Block(_) => { /* blocks can appear between labels */ }
+            _ => break,
+        }
+    }
+    labels
+}
+
+/// If the last region in `body` is a Goto to a label in `targets`, remove it.
+/// Also handles the case where the goto is the last item in a nested if-body.
+fn strip_trailing_goto(body: &[Region], targets: &HashSet<BlockId>) -> Vec<Region> {
+    if body.is_empty() {
+        return body.to_vec();
+    }
+    let last_idx = body.len() - 1;
+    match &body[last_idx] {
+        Region::Goto(id) if targets.contains(id) => {
+            body[..last_idx].to_vec()
+        }
         Region::IfThenElse { condition, then_body, else_body } => {
-            Region::IfThenElse {
-                condition,
-                then_body: reduce_gotos(then_body),
-                else_body: reduce_gotos(else_body),
+            // Recursively strip from nested if-bodies.
+            let new_then = strip_trailing_goto(then_body, targets);
+            let new_else = strip_trailing_goto(else_body, targets);
+            if new_then != *then_body || new_else != *else_body {
+                let mut result = body[..last_idx].to_vec();
+                result.push(Region::IfThenElse {
+                    condition: condition.clone(),
+                    then_body: new_then,
+                    else_body: new_else,
+                });
+                return result;
+            }
+            body.to_vec()
+        }
+        _ => body.to_vec(),
+    }
+}
+
+/// Recursively apply goto reduction to nested regions, passing context
+/// about labels visible at the outer level.
+fn pass_recurse_reduce(regions: Vec<Region>) -> Vec<Region> {
+    let mut result = Vec::with_capacity(regions.len());
+    for i in 0..regions.len() {
+        match &regions[i] {
+            Region::IfThenElse { condition, then_body, else_body } => {
+                // Collect labels that follow this if statement at the current level.
+                let outer_labels = collect_all_labels_after(&regions, i + 1);
+
+                // Apply goto reduction inside the bodies, with awareness of outer labels.
+                let new_then = reduce_gotos_with_context(then_body.clone(), &outer_labels);
+                let new_else = reduce_gotos_with_context(else_body.clone(), &outer_labels);
+                result.push(Region::IfThenElse {
+                    condition: condition.clone(),
+                    then_body: new_then,
+                    else_body: new_else,
+                });
+            }
+            Region::WhileLoop { condition, body } => {
+                result.push(Region::WhileLoop {
+                    condition: condition.clone(),
+                    body: reduce_gotos(body.clone()),
+                });
+            }
+            Region::DoWhile { body, condition } => {
+                result.push(Region::DoWhile {
+                    body: reduce_gotos(body.clone()),
+                    condition: condition.clone(),
+                });
+            }
+            Region::Seq(inner) => {
+                result.push(Region::Seq(reduce_gotos(inner.clone())));
+            }
+            other => {
+                result.push(other.clone());
             }
         }
-        Region::WhileLoop { condition, body } => {
-            Region::WhileLoop {
-                condition,
-                body: reduce_gotos(body),
+    }
+    result
+}
+
+/// Collect ALL labels that appear anywhere after position `start_pos`.
+fn collect_all_labels_after(regions: &[Region], start_pos: usize) -> HashSet<BlockId> {
+    let mut labels = HashSet::new();
+    for j in start_pos..regions.len() {
+        collect_labels_in_region(&regions[j], &mut labels);
+    }
+    labels
+}
+
+/// Collect all Label IDs in a region tree.
+fn collect_labels_in_region(region: &Region, labels: &mut HashSet<BlockId>) {
+    match region {
+        Region::Label(id) => { labels.insert(*id); }
+        Region::Seq(inner) => {
+            for r in inner {
+                collect_labels_in_region(r, labels);
             }
         }
-        Region::DoWhile { body, condition } => {
-            Region::DoWhile {
-                body: reduce_gotos(body),
-                condition,
+        Region::IfThenElse { then_body, else_body, .. } => {
+            for r in then_body {
+                collect_labels_in_region(r, labels);
+            }
+            for r in else_body {
+                collect_labels_in_region(r, labels);
             }
         }
-        Region::Seq(inner) => Region::Seq(reduce_gotos(inner)),
-        other => other,
-    }).collect()
+        Region::WhileLoop { body, .. } | Region::DoWhile { body, .. } => {
+            for r in body {
+                collect_labels_in_region(r, labels);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply goto reduction with knowledge of labels visible at the outer level.
+/// Gotos to outer labels can be treated as "exit from this scope" and
+/// condition inversion can be applied.
+fn reduce_gotos_with_context(regions: Vec<Region>, outer_labels: &HashSet<BlockId>) -> Vec<Region> {
+    // First, apply standard reduction.
+    let mut result = regions;
+    for _ in 0..10 {
+        let before = count_gotos(&result);
+        result = pass_remove_goto_to_next(result);
+        result = pass_simplify_if_goto_fallthrough(result);
+        result = pass_condition_inversion(result);
+        result = pass_remove_trailing_goto_in_if(result);
+        result = pass_invert_goto_to_outer(result, outer_labels);
+        // Recurse into nested regions, passing accumulated outer labels.
+        result = pass_recurse_reduce_with_context(result, outer_labels);
+        let after = count_gotos(&result);
+        if after >= before {
+            break;
+        }
+    }
+    result
+}
+
+/// Recursively apply goto reduction to nested regions, passing outer labels
+/// down to deeper levels.
+fn pass_recurse_reduce_with_context(regions: Vec<Region>, inherited_labels: &HashSet<BlockId>) -> Vec<Region> {
+    let mut result = Vec::with_capacity(regions.len());
+    for i in 0..regions.len() {
+        match &regions[i] {
+            Region::IfThenElse { condition, then_body, else_body } => {
+                // Labels after this if at the current level + inherited outer labels.
+                let mut outer_labels = collect_all_labels_after(&regions, i + 1);
+                for &label in inherited_labels {
+                    outer_labels.insert(label);
+                }
+
+                let new_then = reduce_gotos_with_context(then_body.clone(), &outer_labels);
+                let new_else = reduce_gotos_with_context(else_body.clone(), &outer_labels);
+                result.push(Region::IfThenElse {
+                    condition: condition.clone(),
+                    then_body: new_then,
+                    else_body: new_else,
+                });
+            }
+            Region::WhileLoop { condition, body } => {
+                result.push(Region::WhileLoop {
+                    condition: condition.clone(),
+                    body: reduce_gotos(body.clone()),
+                });
+            }
+            Region::DoWhile { body, condition } => {
+                result.push(Region::DoWhile {
+                    body: reduce_gotos(body.clone()),
+                    condition: condition.clone(),
+                });
+            }
+            Region::Seq(inner) => {
+                result.push(Region::Seq(reduce_gotos(inner.clone())));
+            }
+            other => {
+                result.push(other.clone());
+            }
+        }
+    }
+    result
+}
+
+/// Invert gotos that target labels at the outer level.
+///
+/// Pattern: `if (c) { goto L; } <code>` where L is an outer label
+/// -> `if (!c) { <code> }` with the remaining code after this if
+fn pass_invert_goto_to_outer(regions: Vec<Region>, outer_labels: &HashSet<BlockId>) -> Vec<Region> {
+    let mut result = Vec::new();
+    let mut i = 0;
+    while i < regions.len() {
+        if let Region::IfThenElse { condition, then_body, else_body } = &regions[i] {
+            // Pattern: if (c) { goto L; } where L is an outer label
+            if else_body.is_empty() && then_body.len() == 1 {
+                if let Region::Goto(target) = &then_body[0] {
+                    if outer_labels.contains(target) {
+                        // Collect all remaining regions in this scope.
+                        let remaining: Vec<Region> = regions[i + 1..].to_vec();
+                        // Check that remaining code doesn't have gotos to the same outer target
+                        // (those would need their own inversion first).
+                        // Only invert if remaining is non-empty.
+                        if !remaining.is_empty() && !contains_goto_to(&remaining, *target) {
+                            result.push(Region::IfThenElse {
+                                condition: negate_expr(condition),
+                                then_body: remaining,
+                                else_body: vec![],
+                            });
+                            break; // consumed all remaining
+                        }
+                    }
+                }
+            }
+        }
+        result.push(regions[i].clone());
+        i += 1;
+    }
+    result
 }
 
 /// Find the position of `Label(target)` starting from `start_pos`.

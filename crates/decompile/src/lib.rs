@@ -136,7 +136,6 @@ pub fn decompile_with_strings(
     let frame_info = detect_frame_allocation(ir);
 
     // Stage 4b: Idiom recognition — reverse compiler transforms
-    // (division by constant, sign extension, negation, etc.).
     idioms::simplify(&mut result.inner);
 
     // Stage 4c: SCCP — sparse conditional constant propagation.
