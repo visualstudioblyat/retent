@@ -189,6 +189,27 @@ fn build_function(
         }
     }
 
+    // Build a map from ValueId → register name for known registers.
+    let mut reg_names: std::collections::HashMap<u32, &str> = std::collections::HashMap::new();
+    for block in &ctx.ir.blocks {
+        for eff in &block.effects {
+            let name = match eff.reg {
+                retent_ir::reg::RAX => Some("rax"),
+                retent_ir::reg::RCX => Some("rcx"),
+                retent_ir::reg::RDX => Some("rdx"),
+                retent_ir::reg::RBX => Some("rbx"),
+                retent_ir::reg::RSP => Some("rsp"),
+                retent_ir::reg::RBP => Some("rbp"),
+                retent_ir::reg::RSI => Some("rsi"),
+                retent_ir::reg::RDI => Some("rdi"),
+                _ => None,
+            };
+            if let Some(n) = name {
+                reg_names.insert(eff.result, n);
+            }
+        }
+    }
+
     // Declare ALL variables used in the body that aren't params or already locals.
     {
         let mut all_vars: std::collections::HashSet<u32> = std::collections::HashSet::new();
@@ -201,9 +222,10 @@ fn build_function(
         for &vid in &all_vars {
             if vid != 0 && !declared.contains(&vid) && !param_ids.contains(&vid) {
                 declared.insert(vid);
+                let name = reg_names.get(&vid).map(|s| s.to_string());
                 locals.push(Local {
                     id: vid,
-                    name: None,
+                    name,
                     ty: CType::U64,
                     source: LocalSource::Synthetic,
                     initial_value: None,
@@ -826,39 +848,32 @@ fn build_terminator(ctx: &PipelineCtx, block: &retent_ir::Block) -> Terminator {
 }
 
 fn find_return_value(block: &retent_ir::Block) -> Option<Expr> {
+    // Use exit_regs: the return value is whatever's in RAX at block exit.
+    if let Some(&(_, rax_val)) = block.exit_regs.iter().find(|(r, _)| *r == retent_ir::reg::RAX) {
+        // Find the effect that produced this value
+        if let Some(eff) = block.effects.iter().find(|e| e.result == rax_val) {
+            if eff.opcode == Opcode::Const {
+                let val = eff.operands[0] as u64 | ((eff.operands[1] as u64) << 32);
+                return Some(Expr::Const(val, 32));
+            }
+            return Some(Expr::Var(eff.result));
+        }
+        // RAX value wasn't defined in this block — it was passed through
+        return Some(Expr::Var(rax_val));
+    }
+
+    // Fallback: scan for effects tagged with RAX register
     let ret_idx = block.effects.iter().rposition(|e| e.opcode == Opcode::Return)?;
-    // Scan backward, skipping epilogue (Add with large constants = rsp restoration,
-    // Load from stack = callee-save pops).
     for i in (0..ret_idx).rev() {
         let eff = &block.effects[i];
-        match eff.opcode {
-            // Skip epilogue patterns: add rsp, N (large constant adds)
-            Opcode::Add => {
-                if let Some(def) = block.effects.iter().find(|e| e.result == eff.operands[1]) {
-                    if def.opcode == Opcode::Const {
-                        let val = def.operands[0] as u64;
-                        if val > 16 { continue; } // Large add = epilogue
-                    }
-                }
-                return Some(Expr::Var(eff.result));
-            }
-            // Skip epilogue loads (pop reg)
-            Opcode::Load => continue,
-            Opcode::Const => {
+        if eff.reg == retent_ir::reg::RAX {
+            if eff.opcode == Opcode::Const {
                 let val = eff.operands[0] as u64 | ((eff.operands[1] as u64) << 32);
-                if val <= 1 {
-                    return Some(Expr::Const(val, 32));
-                }
-                // Skip large constants — likely epilogue (add rsp, N)
-                continue;
+                return Some(Expr::Const(val, 32));
             }
-            Opcode::Sub | Opcode::And | Opcode::Or | Opcode::Xor | Opcode::Call => {
-                return Some(Expr::Var(eff.result));
-            }
-            _ => continue,
+            return Some(Expr::Var(eff.result));
         }
     }
-    // Default: return 0 (most common for void/int functions)
     None
 }
 
