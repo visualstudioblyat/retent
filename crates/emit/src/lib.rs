@@ -99,6 +99,9 @@ impl<'a> EmitCtx<'a> {
 
     fn emit_function(&mut self) {
         // Standard includes for compilable output.
+        self.line("#pragma GCC diagnostic ignored \"-Wint-conversion\"");
+        self.line("#pragma GCC diagnostic ignored \"-Wincompatible-pointer-types\"");
+        self.line("#pragma GCC diagnostic ignored \"-Wimplicit-function-declaration\"");
         self.line("#include <stdint.h>");
         self.line("#include <stdlib.h>");
         self.line("#include <string.h>");
@@ -176,6 +179,10 @@ impl<'a> EmitCtx<'a> {
             "readlink", "readdir", "getcwd", "getopt_long",
             "fnmatch", "glob", "globfree",
             "acl_get_file", "acl_free", "acl_to_text", "acl_extended_file",
+            "strspn", "strcspn", "stpcpy", "stpncpy", "memrchr",
+            "__memcpy_chk", "__memmove_chk", "__memset_chk",
+            "getxattr", "lgetxattr", "fgetxattr",
+            "cap_get_file", "cap_free", "cap_to_text",
             "perror", "strerror", "strerror_r",
             "isatty", "isprint", "isspace", "isdigit", "isalpha", "isalnum", "toupper", "tolower",
             "open", "close", "read", "write", "lseek", "stat", "fstat", "lstat",
