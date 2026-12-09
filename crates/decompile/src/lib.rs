@@ -861,11 +861,10 @@ fn build_blocks(ctx: &PipelineCtx, return_type: &CType) -> Vec<SsaBlock> {
 /// If a CondBranch's condition is a constant, simplify to an unconditional Branch.
 fn fold_terminator(term: Terminator, stmts: &[Statement]) -> Terminator {
     if let Terminator::CondBranch { ref condition, true_block, false_block } = term {
-        // Check if the condition variable was assigned a constant in this block.
         let resolved = resolve_to_const(condition, stmts);
         match resolved {
-            Some(0) => return Terminator::Branch(false_block), // condition false → take else
-            Some(_) => return Terminator::Branch(true_block),  // condition true → take then
+            Some(0) => return Terminator::Branch(false_block),
+            Some(_) => return Terminator::Branch(true_block),
             None => {}
         }
     }
