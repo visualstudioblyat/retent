@@ -219,13 +219,8 @@ fn format_expr_depth(expr: &Expr, parent_prec: u8, depth: u32) -> String {
 
         Expr::Load { addr, width } => {
             let type_name = crate::width_to_ptr_type(*width);
-            let addr_text = format_expr(addr);
-            let needs_parens = matches!(addr.as_ref(), Expr::BinOp { .. } | Expr::UnOp { .. });
-            if needs_parens {
-                format!("*({} *)({})", type_name, addr_text)
-            } else {
-                format!("*({} *){}", type_name, addr_text)
-            }
+            let addr_text = format_expr_depth(addr, 13, depth + 1);
+            format!("*({} *){}", type_name, addr_text)
         }
 
         Expr::Cast { ty, expr } => {
@@ -359,10 +354,12 @@ fn sub_names_depth(expr: &Expr, namer: &dyn Fn(VarId) -> String, depth: u32) -> 
         Expr::Load { addr, width } => {
             let type_name = crate::width_to_ptr_type(*width);
             let a = sub_names_depth(addr, namer, depth + 1);
+            let a = maybe_paren_child(addr, 13, &a);
             format!("*({} *){}", type_name, a)
         }
         Expr::Cast { ty, expr } => {
             let inner = sub_names_depth(expr, namer, depth + 1);
+            let inner = maybe_paren_child(expr, 13, &inner);
             format!("({}){}", crate::format_ctype(ty), inner)
         }
         Expr::Deref(inner) => {
@@ -426,6 +423,22 @@ fn maybe_paren_child(expr: &Expr, required_prec: u8, formatted: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn named_load_preserves_address_precedence() {
+        let expr = Expr::Load {
+            addr: Box::new(Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Var(1)),
+                rhs: Box::new(Expr::Const(3, 64)),
+            }),
+            width: 8,
+        };
+        assert_eq!(
+            substitute_names(&expr, &|_| "ptr".into()),
+            format_expr(&expr).replace("v1", "ptr"),
+        );
+    }
 
     #[test]
     fn constant_formatting() {

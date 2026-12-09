@@ -616,16 +616,11 @@ fn rename_block(
         for eff in &block.effects {
             let class = classify_effect(eff, slot_map, effects_by_value);
             match class {
-                EffectClass::Load(var_id) => {
-                    // Map the load's result to the current reaching definition
-                    // of this variable.
+                EffectClass::Load(var_id) if var_id != 0 => {
+                    // A tracked stack slot has a known address. The shared
+                    // Memory state does not identify the contents of any load.
                     if let Some(reaching_val) = state.current_def(var_id) {
                         value_map.insert(eff.result, reaching_val);
-                    } else {
-                        // No reaching definition: create a live-in value.
-                        let live_in = state.fresh_value();
-                        state.push_def(var_id, live_in);
-                        value_map.insert(eff.result, live_in);
                     }
                 }
                 EffectClass::Store(var_id) => {
@@ -639,7 +634,7 @@ fn rename_block(
                     let unknown = state.fresh_value();
                     state.push_def(0, unknown); // VarId 0 = Memory
                 }
-                EffectClass::Return | EffectClass::None => {}
+                EffectClass::Load(_) | EffectClass::Return | EffectClass::None => {}
             }
         }
     }
@@ -811,7 +806,7 @@ mod tests {
                 id: 0,
                 address: 0x1000,
                 effects: vec![
-                    make_arg(0, 0),          // fp
+                    make_arg(0, stack_discovery::FRAME_POINTER_ARG), // fp
                     make_const(1, -16i64),   // offset
                     make_add(2, 0, 1),       // addr = fp - 16
                     make_const(3, 42),       // value
@@ -830,6 +825,31 @@ mod tests {
         assert_eq!(result.renamed.get(&5), Some(&3));
         // No phi nodes needed in a linear block.
         assert!(result.phis[0].is_empty());
+    }
+
+    #[test]
+    fn unknown_memory_load_keeps_its_result() {
+        let ir = FunctionIr {
+            entry: 0x1000,
+            blocks: vec![Block {
+                id: 0,
+                address: 0x1000,
+                effects: vec![
+                    make_arg(0, 0),
+                    make_arg(1, 1),
+                    make_const(2, 42),
+                    make_load(3, 0, 8),
+                    make_store(4, 1, 2, 8),
+                    make_load(5, 0, 8),
+                    make_return(6),
+                ],
+                ..Default::default()
+            }],
+            jump_tables: vec![],
+        };
+        let result = build(&ir, &StackLayout::default()).unwrap();
+        assert!(!result.renamed.contains_key(&3));
+        assert!(!result.renamed.contains_key(&5));
     }
 
     #[test]

@@ -1,20 +1,20 @@
 # retent
 
-A fast, research-backed x86-64 decompiler.
+An experimental x86-64 decompiler.
 
-retent decompiles stripped ELF binaries to readable C pseudocode. It produces output comparable to Ghidra and IDA Pro on function signature recovery and varargs detection, while running 100-1000x faster.
+retent decompiles stripped ELF binaries to C pseudocode. The [project README](README.md#roadmap) tracks the work needed for a matched comparison with Kuna, Ghidra, and IDA.
 
-## Verified Performance
+## Historical single-function timings
 
 | Binary | Size | Time (release) | Functions detected |
 |--------|------|----------------|-------------------|
 | /usr/bin/ls | 191K | 27ms | 323 (.eh_frame) |
-| /usr/bin/bash | 1.3M | 31ms | — |
+| /usr/bin/bash | 1.3M | 31ms | n/a |
 | git | 5.7M | 38ms | 5,863 (.eh_frame) |
-| ssh | 1.3M | — | 703 (.eh_frame) |
-| chromium | 324M | 437ms | — |
+| ssh | 1.3M | n/a | 703 (.eh_frame) |
+| chromium | 324M | 437ms | n/a |
 
-Ghidra requires 5-60 minutes of analysis on the same binaries before producing any output. IDA Pro's analysis is faster but still measured in minutes for large binaries. retent produces output in milliseconds because it decodes only the requested function, not the entire binary.
+These timings cover single-function Retent runs. A comparative timing needs equivalent analysis scope and separate cold-start, warm-query, and whole-binary measurements.
 
 ## Features
 
@@ -28,11 +28,9 @@ Ghidra requires 5-60 minutes of analysis on the same binaries before producing a
 - 55 known libc function signatures with parameter types and return types
 - Constraint-based type propagation from call sites
 - Known signature application: `void error(int, int, char *)` instead of `uint64_t error(uint64_t, uint64_t, uint64_t)`
-- Ghidra shows `void error(void)` on the same function — retent recovers all three parameters correctly
 
 **Output quality**
 - Varargs detection: recognizes the x86-64 SysV register save area pattern and replaces 8 opaque SSE stores + 4 va_list setup stores with `va_start(ap, ...)`
-- Neither Ghidra nor IDA detect this pattern on `error()` in coreutils
 - Stack canary suppression: detects fs:0x28 load/compare/branch pattern
 - Prologue/epilogue suppression: frame allocation and callee-save noise removed
 - Stack frame resolution: `rsp - 0xd8` offsets matching Ghidra/IDA style
@@ -86,7 +84,9 @@ Every major feature is backed by published research:
 - **Jump table recovery**: bcov hypothesis testing, angr CFGFast, Ghidra JumpTable class
 - **Function boundaries**: .eh_frame FDE parsing (DWARF spec), Binary Ninja architecture-agnostic detection
 
-## Comparison with Ghidra on `error()` from coreutils ls
+## Historical example from coreutils `ls`
+
+This example records one earlier output comparison for `error()`. The Ghidra version and analysis settings were not recorded.
 
 **retent** (18 lines, 27ms):
 ```c
@@ -112,4 +112,4 @@ void error(void)
 }
 ```
 
-retent recovers the correct parameter types (`int, int, char *`) and detects the varargs pattern. Ghidra misses all parameters and shows the raw stack canary check.
+In this example, Retent recovered the parameter types (`int, int, char *`) and recognized the varargs setup. The recorded Ghidra output omitted the parameters and showed the stack canary check.

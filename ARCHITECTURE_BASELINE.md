@@ -1,5 +1,17 @@
 # Architecture baseline — retent at 9994f3a
 
+This is the original baseline. The [current parity milestones](README.md#roadmap) and the experiment below use newer evidence.
+
+## Calibrating the correctness check
+
+**Decision.** Use executable behavior to accept semantic fixes. Use line count and compilability as diagnostics.
+
+**Prediction.** For an optimized ELF fixture implementing `return p[3]`, both the emitted C and a deliberately broken version that adds the offset after the dereference should compile and have the same line count. Only the emitted C should agree with a separately compiled native reference.
+
+**Observed on 2026-12-09.** The working tree at `5abb987` with the local SSA and emitter fixes produced 19 lines for both variants. Both compiled with `cc -O2 -Wall -Werror`. With `p[0] = 1` and `p[3]` swept from 0 to 255, the emitted version had 0 mismatches and exited 0. The broken version had 255 mismatches and exited 1.
+
+**Decision after the run.** The prediction held. Adopt native execution as the reference for this fixture class. This experiment establishes the byte-load check's ability to reject the precedence bug. The relative frequency of loader, lifter, SSA, and emission failures across projects is still open.
+
 Revision: 9994f3a (2026-12-08). 106 commits, 22,892 lines, 10 crates.
 
 ## 1. Production target

@@ -27,4 +27,4 @@ cargo build && bash tests/integration.sh
 
 ## Research
 
-Grimoires in `~/Desktop/crux-re/`. Engineering handoff in `HANDOFF_STRUCT_RECOVERY.md`.
+Grimoires in `~/Desktop/crux-re/`.

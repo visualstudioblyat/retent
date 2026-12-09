@@ -454,45 +454,57 @@ mod tests {
 
     #[test]
     fn match_exact_prefix() {
+        let prefix: Vec<u8> = (0..16).collect();
         let mut db = SignatureDb::new();
         db.add(Signature {
-            prefix: vec![0x55, 0x48, 0x89, 0xE5],
-            mask: vec![true; 4],
-            crc: 0, crc_len: 0, crc_offset: 4, func_size: 10,
+            prefix: prefix.clone(),
+            mask: vec![true; 16],
+            crc: 0, crc_len: 0, crc_offset: 16, func_size: 16,
             name: "test_func".into(),
         });
-        assert_eq!(db.match_function(&[0x55, 0x48, 0x89, 0xE5, 0x90]), Some("test_func"));
-        assert_eq!(db.match_function(&[0x55, 0x48, 0x89, 0xE6, 0x90]), None);
+        assert_eq!(db.match_function(&prefix), Some("test_func"));
+        assert_eq!(db.match_function(&prefix[..15]), None);
+
+        let mut wrong = prefix;
+        wrong[15] = 0xff;
+        assert_eq!(db.match_function(&wrong), None);
     }
 
     #[test]
     fn match_with_wildcard() {
+        let mut prefix: Vec<u8> = (0..17).collect();
+        let mut mask = vec![true; 17];
+        mask[1] = false;
         let mut db = SignatureDb::new();
         db.add(Signature {
-            prefix: vec![0x55, 0x00, 0x89, 0xE5],
-            mask: vec![true, false, true, true],
-            crc: 0, crc_len: 0, crc_offset: 4, func_size: 10,
+            prefix: prefix.clone(),
+            mask,
+            crc: 0, crc_len: 0, crc_offset: 17, func_size: 17,
             name: "wild_func".into(),
         });
-        // Wildcard at byte 1: any value should match.
-        assert_eq!(db.match_function(&[0x55, 0xFF, 0x89, 0xE5, 0x90]), Some("wild_func"));
-        assert_eq!(db.match_function(&[0x55, 0x00, 0x89, 0xE5, 0x90]), Some("wild_func"));
-        assert_eq!(db.match_function(&[0x55, 0x42, 0x89, 0xE5, 0x90]), Some("wild_func"));
-        // Wrong exact byte should not match.
-        assert_eq!(db.match_function(&[0x55, 0xFF, 0x89, 0xE6, 0x90]), None);
+        for byte in [0xff, 0x00, 0x42] {
+            prefix[1] = byte;
+            assert_eq!(db.match_function(&prefix), Some("wild_func"));
+        }
+        prefix[16] = 0xff;
+        assert_eq!(db.match_function(&prefix), None);
     }
 
     #[test]
     fn wildcard_at_start_goes_to_linear() {
+        let mut prefix: Vec<u8> = (0..17).collect();
+        let mut mask = vec![true; 17];
+        mask[0] = false;
         let mut db = SignatureDb::new();
         db.add(Signature {
-            prefix: vec![0x00, 0x48, 0x89, 0xE5],
-            mask: vec![false, true, true, true],
-            crc: 0, crc_len: 0, crc_offset: 4, func_size: 10,
+            prefix: prefix.clone(),
+            mask,
+            crc: 0, crc_len: 0, crc_offset: 17, func_size: 17,
             name: "start_wild".into(),
         });
         assert_eq!(db.wildcard_sigs.len(), 1);
-        assert_eq!(db.match_function(&[0xCC, 0x48, 0x89, 0xE5, 0x90]), Some("start_wild"));
+        prefix[0] = 0xcc;
+        assert_eq!(db.match_function(&prefix), Some("start_wild"));
     }
 
     #[test]

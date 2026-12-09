@@ -8,11 +8,10 @@
 //! **Key difference from `condense::fold_single_use`:**
 //! - Runs multiple passes until no more substitutions are possible.
 //! - Tracks expression depth to avoid blowup.
-//! - Inlines Call results into assignments / returns (not into arbitrary
-//!   positions where reordering might change semantics).
+//! - Keeps call results at their original evaluation sites.
 //! - Removes dead definitions after each round.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use retent_emit::{
     BinOp, CallTarget, Expr, Statement, SsaFunction, Terminator,
@@ -102,7 +101,7 @@ fn propagate_round(func: &mut SsaFunction) -> bool {
     // 1. Build use counts across the whole function.
     let use_counts = count_all_uses(func);
 
-    // 2. Build the def map: VarId -> (defining Expr, is_call).
+    // 2. Build the map of candidate definitions.
     //    Only collect defs with exactly 1 use.
     let defs = collect_single_use_defs(func, &use_counts);
     if defs.is_empty() {
@@ -110,7 +109,7 @@ fn propagate_round(func: &mut SsaFunction) -> bool {
     }
 
     // 3. Filter: decide which defs are safe to inline.
-    let inlinable = filter_inlinable(&defs);
+    let inlinable = filter_inlinable(defs);
     if inlinable.is_empty() {
         return false;
     }
@@ -118,16 +117,6 @@ fn propagate_round(func: &mut SsaFunction) -> bool {
     // 4. Substitute and remove inlined definitions.
     let changed = apply_substitutions(func, &inlinable);
     changed
-}
-
-// ---------------------------------------------------------------------------
-// Def descriptor
-// ---------------------------------------------------------------------------
-
-#[derive(Clone)]
-struct DefInfo {
-    expr: Expr,
-    is_call: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -217,55 +206,21 @@ fn count_reads_terminator(term: &Terminator, counts: &mut HashMap<VarId, usize>)
 fn collect_single_use_defs(
     func: &SsaFunction,
     use_counts: &HashMap<VarId, usize>,
-) -> HashMap<VarId, DefInfo> {
-    let mut defs: HashMap<VarId, DefInfo> = HashMap::new();
+) -> HashMap<VarId, Expr> {
+    let mut defs = HashMap::new();
 
     for block in &func.blocks {
         for stmt in &block.stmts {
-            match stmt {
-                Statement::Assign { dst, expr } => {
-                    let uses = use_counts.get(dst).copied().unwrap_or(0);
-                    // Single-use: always inline.
-                    // Multi-use: only for trivial expressions (Var, Const, Raw)
-                    // and shallow Arrow/Field (depth <= 2). Load can be deep.
-                    let trivial = matches!(expr, Expr::Var(_) | Expr::Const(..) | Expr::Raw(_));
-                    let shallow_field = matches!(expr, Expr::Arrow { .. } | Expr::Field { .. })
-                        && expr_depth(expr) <= 2;
-                    if uses == 1 || (uses > 0 && (trivial || shallow_field)) {
-                        defs.insert(
-                            *dst,
-                            DefInfo {
-                                expr: expr.clone(),
-                                is_call: false,
-                            },
-                        );
-                    }
+            if let Statement::Assign { dst, expr } = stmt {
+                let uses = use_counts.get(dst).copied().unwrap_or(0);
+                let trivial = matches!(expr, Expr::Var(_) | Expr::Const(..) | Expr::Raw(_));
+                let shallow_field = matches!(expr, Expr::Arrow { .. } | Expr::Field { .. })
+                    && expr_depth(expr) <= 2;
+                if (uses == 1 || (uses > 0 && (trivial || shallow_field)))
+                    && !matches!(expr, Expr::Call { .. })
+                {
+                    defs.insert(*dst, expr.clone());
                 }
-                Statement::Call {
-                    result: Some(r),
-                    target,
-                    args,
-                } => {
-                    if use_counts.get(r).copied().unwrap_or(0) == 1 {
-                        // Build an Expr::Call so we can inline it.
-                        let name = match target {
-                            CallTarget::Direct(n) => n.clone(),
-                            CallTarget::Address(a) => format!("sub_{:x}", a),
-                            CallTarget::Indirect(_) => continue, // skip indirect
-                        };
-                        defs.insert(
-                            *r,
-                            DefInfo {
-                                expr: Expr::Call {
-                                    name,
-                                    args: args.clone(),
-                                },
-                                is_call: true,
-                            },
-                        );
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -321,100 +276,29 @@ fn is_cheap(expr: &Expr) -> bool {
     )
 }
 
-fn filter_inlinable(defs: &HashMap<VarId, DefInfo>) -> HashMap<VarId, Expr> {
-    let mut result = HashMap::new();
-    for (&var, info) in defs {
-        let dominated = should_inline(info);
-        if dominated {
-            result.insert(var, info.expr.clone());
-        }
-    }
-    result
+fn filter_inlinable(mut defs: HashMap<VarId, Expr>) -> HashMap<VarId, Expr> {
+    defs.retain(|_, expr| is_cheap(expr) || expr_depth(expr) < MAX_DEPTH);
+    defs
 }
 
-fn should_inline(info: &DefInfo) -> bool {
-    // Cheap expressions: always inline.
-    if is_cheap(&info.expr) {
-        return true;
-    }
-    // Calls: inline — the single-use guard already ensures we won't
-    // duplicate side effects.  (Calls are only collected when they have
-    // exactly 1 use.)
-    if info.is_call {
-        return true;
-    }
-    // BinOp / UnOp / Cast: inline if the defining expression isn't too deep.
-    let depth = expr_depth(&info.expr);
-    depth < MAX_DEPTH
-}
-
-// ---------------------------------------------------------------------------
-// Step 4 — substitute into use sites, remove dead defs
-// ---------------------------------------------------------------------------
-
-fn apply_substitutions(
-    func: &mut SsaFunction,
-    inlinable: &HashMap<VarId, Expr>,
-) -> bool {
-    let mut any_changed = false;
-
-    // Track which call-result vars we inlined so we can remove the
-    // original Call statement.
-    let call_vars: HashSet<VarId> = inlinable
-        .keys()
-        .copied()
-        .collect();
-
+fn apply_substitutions(func: &mut SsaFunction, inlinable: &HashMap<VarId, Expr>) -> bool {
+    let mut changed = false;
     for block in &mut func.blocks {
-        let mut new_stmts: Vec<Statement> = Vec::with_capacity(block.stmts.len());
-
-        for stmt in std::mem::take(&mut block.stmts) {
-            // Was this def inlined? If so, handle carefully:
-            // - Assign with no side effects: drop entirely
-            // - Call whose result was inlined: keep call, drop result assignment
-            if should_remove_stmt(&stmt, inlinable, &call_vars) {
-                // Preserve calls for side effects even when result is inlined
-                if let Statement::Call { result: Some(_), target, args } = &stmt {
-                    new_stmts.push(Statement::Call {
-                        result: None,
-                        target: target.clone(),
-                        args: args.clone(),
-                    });
-                }
-                any_changed = true;
-                continue;
-            }
-
-            // Substitute variables inside the statement.
-            let substituted = substitute_stmt(stmt, inlinable);
-            new_stmts.push(substituted);
+        for stmt in &mut block.stmts {
+            let replacement = substitute_stmt(stmt.clone(), inlinable);
+            changed |= replacement != *stmt;
+            *stmt = replacement;
         }
 
-        block.stmts = new_stmts;
-
-        // Substitute inside the terminator.
-        block.terminator = substitute_terminator(block.terminator.clone(), inlinable);
+        let replacement = substitute_terminator(block.terminator.clone(), inlinable);
+        changed |= replacement != block.terminator;
+        block.terminator = replacement;
     }
 
-    any_changed
-}
-
-/// Should this statement be removed because we inlined its definition?
-fn should_remove_stmt(
-    stmt: &Statement,
-    inlinable: &HashMap<VarId, Expr>,
-    _call_vars: &HashSet<VarId>,
-) -> bool {
-    match stmt {
-        // An Assign whose dst was inlined: remove it.
-        Statement::Assign { dst, .. } => inlinable.contains_key(dst),
-        // A Call whose result was inlined: remove it (the call expression
-        // has been folded into the use site).
-        Statement::Call {
-            result: Some(r), ..
-        } => inlinable.contains_key(r),
-        _ => false,
-    }
+    // The depth limit can leave references to a candidate definition.
+    // Count surviving uses before removing any assignments.
+    remove_dead_defs(func);
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -735,8 +619,29 @@ mod tests {
     }
 
     #[test]
+    fn depth_limited_substitution_keeps_the_definition() {
+        let mut use_expr = Expr::Var(1);
+        for _ in 0..9 {
+            use_expr = Expr::Cast {
+                ty: retent_emit::CType::U64,
+                expr: Box::new(use_expr),
+            };
+        }
+        let stmts = vec![
+            Statement::Assign {
+                dst: 1,
+                expr: Expr::Var(10),
+            },
+            Statement::Return(Some(use_expr)),
+        ];
+        let mut func = make_func(stmts, Terminator::Return);
+        propagate(&mut func);
+        assert!(matches!(func.blocks[0].stmts[0], Statement::Assign { dst: 1, .. }));
+    }
+
+    #[test]
     fn propagate_call_result() {
-        // v1 = strlen(s); if (v1 == 0)  -->  if (strlen(s) == 0)
+        // The branch must use the result of the original call.
         let stmts = vec![Statement::Call {
             result: Some(1),
             target: CallTarget::Direct("strlen".into()),
@@ -754,17 +659,15 @@ mod tests {
         let mut func = make_func(stmts, term);
         propagate(&mut func);
 
-        // The Call result is inlined into the terminator.
-        // The original Call is preserved with result=None for side effects.
         assert_eq!(func.blocks[0].stmts.len(), 1);
         if let Statement::Call { result, .. } = &func.blocks[0].stmts[0] {
-            assert!(result.is_none(), "preserved call should have result=None");
+            assert_eq!(*result, Some(1));
         } else {
-            panic!("expected preserved Call statement");
+            panic!("expected Call statement");
         }
         if let Terminator::CondBranch { condition, .. } = &func.blocks[0].terminator {
             if let Expr::BinOp { lhs, .. } = condition {
-                assert!(matches!(lhs.as_ref(), Expr::Call { .. }));
+                assert!(matches!(lhs.as_ref(), Expr::Var(1)));
             } else {
                 panic!("expected BinOp in condition");
             }

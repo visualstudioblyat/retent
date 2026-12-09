@@ -178,7 +178,7 @@ pub struct SsaBlock {
 }
 
 /// A high-level statement — no machine-level noise.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
     /// `dst = expr;`
     Assign { dst: VarId, expr: Expr },
@@ -199,7 +199,7 @@ pub enum Statement {
 }
 
 /// How control leaves a basic block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Terminator {
     /// Unconditional branch to another block.
     Branch(BlockId),
@@ -216,7 +216,7 @@ pub enum Terminator {
 }
 
 /// Target of a function call.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CallTarget {
     /// Call to a named function.
     Direct(String),

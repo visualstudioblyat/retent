@@ -6,11 +6,9 @@ retent takes a stripped binary and produces C pseudocode. It supports single-fun
 
 ## Install
 
-Requires Rust (stable). No other dependencies.
+Requires stable Rust. From the repository root, run the release build:
 
 ```bash
-git clone https://github.com/visualstudioblyat/retent.git
-cd retent
 cargo build --release
 ```
 
@@ -21,16 +19,16 @@ The binary is at `target/release/retent`.
 Decompile a single function by address:
 
 ```bash
-retent decompile /usr/bin/ls 0x3262
+./target/release/retent decompile /path/to/binary 0xFUNCTION_ADDRESS
 ```
 
-Decompile an entire binary (callee-first order, all .eh_frame functions):
+Decompile discovered functions in callee-first order:
 
 ```bash
-retent decompile-all /usr/bin/ls > ls_decompiled.c
+./target/release/retent decompile-all /path/to/binary > decompiled.c
 ```
 
-## What it does
+## Implemented
 
 - Recursive-descent x86-64 decoding via iced-x86
 - SSA construction with Cooper-Harvey-Kennedy dominators
@@ -39,6 +37,8 @@ retent decompile-all /usr/bin/ls > ls_decompiled.c
 - Jump table and GOT tail call recovery
 - Control flow structuring with goto reduction
 - Whole-binary batch decompilation with Tarjan SCC ordering
+
+The current tree fixes a byte-load error in SSA and C emission and a propagation bug that could emit the same call twice. The emitted byte-load fixture matched native execution on all 256 byte values. The integration suite also checks that two independent struct pointers keep distinct field layouts.
 
 ## What it produces
 
@@ -66,7 +66,7 @@ int32_t sub_bdb0(struct struct_bdb0 * arg0, uint64_t arg1, uint8_t * arg2)
 
 ## Current state
 
-Measured on coreutils at -O2 (6,287 functions across 92 binaries):
+Historical local measurements on coreutils at -O2 covered 6,287 functions across 92 binaries. These measurements need to be rerun on the current tree. A comparison with another decompiler requires the same binaries, function list, and scoring configuration.
 
 | Metric | retent | What it means |
 |--------|--------|---------------|
@@ -76,27 +76,51 @@ Measured on coreutils at -O2 (6,287 functions across 92 binaries):
 | Batch success | 98% | Functions decompiled without crash |
 | Batch speed | 12.8s | 323 functions from ls (release build) |
 
-This is an early-stage tool. The output is readable but types are mostly `uint64_t`, variables are unnamed (`tmp_N`), and compilability without suppressing warnings is around 10%.
+Retent is a working prototype for x86-64 System V ELF. It has exercised function discovery, import resolution, SSA, struct recovery, and C emission on selected binaries. The historical estimate for compiling emitted C without warning suppressions is around 10%. A successful batch result records that a function produced output without crashing. Behavioral correctness remains unmeasured for the corpus.
+
+## Roadmap
+
+The first target is headless decompilation quality on stripped x86-64 Linux ELF from GCC and Clang. Compare against Kuna, Ghidra, and IDA's Hex-Rays decompiler on identical binaries. Broad architecture support and interactive analysis are separate product milestones.
+
+Start with two prerequisites that can proceed in parallel. Fix virtual-address mapping for non-PIE ELF and make the DecBench adapter record one outcome per requested function. Use the reconciled results to decide whether to prioritize instruction semantics, function discovery, or later recovery passes.
+
+| Milestone | Current evidence | Exit criteria |
+|-----------|------------------|---------------|
+| Load and discover functions | PIE fixtures work. A non-PIE fixture panics when the CLI indexes file bytes with a virtual address. | Both CLI entry points handle PIE and non-PIE and report unmapped addresses cleanly. Record function discovery precision and recall against a reference function list. |
+| Preserve machine semantics | A byte-load regression passes all 256 inputs after the SSA and emitter fixes. Common optimized multiplication and conditional moves still produce opaque effects. Extension lowering loses signedness and source width. | Compiled fixtures agree with native execution across operand widths, flags, calls, branches, and memory side effects. Report unsupported operations per function. |
+| Recover useful source-level information | Selected struct offsets and distinct pointer types pass regression checks. Corpus-level type, call, and control-flow quality is unverified on the current tree. | Score structure, types, and recompiled output separately on a pinned corpus. Include held-out projects and inspect failures by pass. |
+| Demonstrate competitive quality | No matched comparison against all three reference engines has been run. | Publish per-tool results on the same function addresses, including behavior where executable, function coverage, timeouts, and latency under comparable analysis conditions. |
+
+Use [DecBench](https://decbench.com/leaderboard/) for structure, type recovery, and normalized recompiled assembly. Its Union score counts functions that are perfect on at least one metric. Pair it with executable differential tests for return values, memory writes, and calls.
+
+### DecBench coverage and comparison
+
+Use the full function manifest from a pinned DecBench dataset. Publish the dataset revision, tool versions, and run configuration. Identify each result by binary and requested entry address, and verify the actual entry address before scoring. The manifest supplies the denominator even when a tool produces no output.
+
+For each function record a terminal outcome, such as emitted, unsupported target, wrong entry, timeout, error, or empty output. For emitted functions, show Retent and the reference tools side by side with structure, type, and recompilation scores where available. Report executable behavior separately for fixtures that can be run against a native reference.
+
+Report both full-dataset coverage and quality on the declared x86-64 System V ELF slice. Keep unsupported targets visible in the full-dataset view. Summarize quality by project and optimization level as well as across the slice, and keep per-function results available to inspect. A competitive claim needs a quality threshold and reference versions chosen before inspecting the acceptance run.
 
 ## Architecture
 
 ```
 crates/
-  types/       59 lines    Variable and type definitions
-  ir/         119 lines    Register-aware intermediate representation
-  decode/    3462 lines    x86-64 recursive descent decoder
-  ssa/       1955 lines    SSA construction and stack discovery
-  decompile/ 11978 lines   Pipeline: types, calls, SCCP, structs, propagation
-  emit/      3328 lines    C code emission and control flow structuring
-  loader/     922 lines    ELF loading, .eh_frame, GOT/PLT
-  store/      474 lines    Content-addressed decompilation cache
-  flirt/      511 lines    Function signature matching
-  cli/        424 lines    CLI driver
+  types/      Variables, addresses, and value identifiers
+  ir/         Register-aware intermediate representation
+  decode/     Recursive-descent x86-64 instruction decoding and lifting
+  ssa/        SSA construction and stack slot discovery
+  decompile/  Type recovery, call analysis, constant propagation, and struct recovery
+  emit/       Control flow structuring and C pseudocode emission
+  loader/     ELF, PE, and Mach-O parsing with ELF .eh_frame and GOT/PLT recovery
+  store/      Content-addressed decompilation cache
+  flirt/      Function signature matching
+  cli/        Single-function and whole-binary decompilation commands
 ```
 
 ## Tests
 
 ```bash
+cargo test --workspace
 cargo build && bash tests/integration.sh
 ```
 
