@@ -783,16 +783,42 @@ fn suppress_canary(func: &mut SsaFunction) {
             }
         });
 
-        // If the terminator branches to a block that only contains __stack_chk_fail,
-        // or if the condition uses a canary var, suppress it.
-        if let retent_emit::Terminator::CondBranch { condition, true_block, false_block } = &block.terminator {
+        // Canary branch folding is done in a second pass below (borrow conflict).
+    }
+
+    // Second pass: fold canary CondBranches to the non-fail side.
+    for bi in 0..func.blocks.len() {
+        if let retent_emit::Terminator::CondBranch { ref condition, true_block, false_block } = func.blocks[bi].terminator {
             if expr_uses_any(condition, &canary_vars) {
-                // The canary check is always "if (canary_ok) goto normal; else goto fail"
-                // Replace with unconditional branch to the normal path (true branch).
-                block.terminator = retent_emit::Terminator::Branch(*true_block);
+                let true_is_fail = is_chk_fail_block(&func.blocks, true_block);
+                let false_is_fail = is_chk_fail_block(&func.blocks, false_block);
+                let normal = if true_is_fail {
+                    false_block
+                } else if false_is_fail {
+                    true_block
+                } else {
+                    continue;
+                };
+                func.blocks[bi].terminator = retent_emit::Terminator::Branch(normal);
             }
         }
     }
+}
+
+fn is_chk_fail_block(blocks: &[retent_emit::SsaBlock], block_id: u32) -> bool {
+    let idx = block_id as usize;
+    if idx >= blocks.len() { return false; }
+    let block = &blocks[idx];
+    block.stmts.iter().any(|s| {
+        if let retent_emit::Statement::Call { target, .. } = s {
+            match target {
+                retent_emit::CallTarget::Direct(name) => name == "__stack_chk_fail",
+                _ => false,
+            }
+        } else {
+            false
+        }
+    })
 }
 
 fn is_canary_load(expr: &Expr) -> bool {
