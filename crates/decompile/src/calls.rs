@@ -545,20 +545,18 @@ pub fn estimate_param_count(
             let n_value_ops = value_operand_count(eff.opcode);
             for i in 0..n_value_ops {
                 let op = eff.operands[i];
-                if op == 0 { continue; } // ValueId 0 is never assigned
+                if op == 0 { continue; }
                 if let Some(&idx) = arg_id_to_index.get(&op) {
-                    // In non-entry blocks, only count if the Arg value is
-                    // still live (register wasn't overwritten in entry block).
-                    if !is_entry && !live_after_entry.contains(&op) {
-                        continue;
-                    }
-                    if (idx as usize) < used.len() {
-                        used[idx as usize] = true;
+                    if is_entry || live_after_entry.contains(&op) {
+                        if (idx as usize) < used.len() {
+                            used[idx as usize] = true;
+                        }
                     }
                 }
             }
         }
     }
+
 
     // 4. Noreturn-wrapper heuristic: if every call in the function targets
     //    a known noreturn function and the function ends with Unreachable or

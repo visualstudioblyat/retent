@@ -127,25 +127,28 @@ fn decompile_at(
     let flirt_db = &ctx.flirt_db;
     let file_bytes = &ctx.file_bytes;
 
-    let mut result = retent_decompile::decompile_with_strings(
-        &ir, &ssa, &config,
-        &|addr| {
-            if let Some(name) = symbols.get(&addr) {
-                return Some(name.clone());
-            }
-            if let Some(text) = text_section {
-                if addr >= text.address && addr < text.address + text.file_size {
-                    let offset = text.file_offset as usize + (addr - text.address) as usize;
-                    if let Some(func_bytes) = file_bytes.get(offset..file_bytes.len().min(offset + 64)) {
-                        if let Some(name) = flirt_db.match_function(func_bytes) {
-                            return Some(name.to_string());
-                        }
+    let sym_lookup = |addr: u64| -> Option<String> {
+        if let Some(name) = symbols.get(&addr) {
+            return Some(name.clone());
+        }
+        if let Some(text) = text_section {
+            if addr >= text.address && addr < text.address + text.file_size {
+                let offset = text.file_offset as usize + (addr - text.address) as usize;
+                if let Some(func_bytes) = file_bytes.get(offset..file_bytes.len().min(offset + 64)) {
+                    if let Some(name) = flirt_db.match_function(func_bytes) {
+                        return Some(name.to_string());
                     }
                 }
             }
-            None
-        },
-        &|addr| ctx.binary.read_cstring(addr, file_bytes),
+        }
+        None
+    };
+    let str_lookup = |addr: u64| -> Option<String> {
+        ctx.binary.read_cstring(addr, file_bytes)
+    };
+
+    let mut result = retent_decompile::decompile_full(
+        &ir, &ssa, &config, &sym_lookup, &str_lookup, _proto_db,
     );
 
     let plt_map = &ctx.binary.plt_map;

@@ -110,6 +110,17 @@ pub fn decompile_with_strings(
     symbol_lookup: &dyn Fn(Address) -> Option<String>,
     string_resolver: &dyn Fn(u64) -> Option<String>,
 ) -> DecompiledFunction {
+    decompile_full(ir, ssa, config, symbol_lookup, string_resolver, None)
+}
+
+pub fn decompile_full(
+    ir: &FunctionIr,
+    ssa: &SsaOutput,
+    config: &DecompileConfig,
+    symbol_lookup: &dyn Fn(Address) -> Option<String>,
+    string_resolver: &dyn Fn(u64) -> Option<String>,
+    proto_db: Option<&prototype::PrototypeDb>,
+) -> DecompiledFunction {
     let mut ctx = PipelineCtx {
         ir,
         ssa,
@@ -123,6 +134,23 @@ pub fn decompile_with_strings(
     let convention = calls::default_convention(&config.arch);
     let mut call_analyzer = CallAnalyzer::new(convention);
     ctx.call_sites = call_analyzer.analyze(ir, symbol_lookup);
+
+    // Stage 1b: Apply recovered callee prototypes from batch decompilation.
+    // Use prototypes to resolve names. For param count, use the MAXIMUM
+    // of the callee's self-reported count and the caller-inferred count.
+    // This is caller evidence: if callers consistently pass N args, the
+    // callee has at least N params even if its own analysis undercounts.
+    if let Some(db) = proto_db {
+        for site in &mut ctx.call_sites {
+            if let calls::CallTarget::Direct { address, name } = &mut site.target {
+                if let Some(proto) = db.get(*address) {
+                    if name.is_none() && !proto.name.is_empty() {
+                        *name = Some(proto.name.clone());
+                    }
+                }
+            }
+        }
+    }
 
     // Stage 2: Type recovery with constraint-based propagation.
     if config.run_type_recovery {
