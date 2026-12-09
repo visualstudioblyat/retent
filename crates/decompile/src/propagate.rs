@@ -567,7 +567,7 @@ fn substitute_terminator(
 
 /// Remove definitions whose result is never read.
 /// Truncate any expression deeper than `max_depth` to a Var placeholder.
-fn clamp_all_exprs(func: &mut SsaFunction, max_depth: u32) {
+pub fn clamp_all_exprs(func: &mut SsaFunction, max_depth: u32) {
     for block in &mut func.blocks {
         for stmt in &mut block.stmts {
             match stmt {

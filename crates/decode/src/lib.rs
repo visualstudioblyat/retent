@@ -275,6 +275,8 @@ fn decode_all(
     let mut raw_jump_tables: Vec<RawJumpTable> = Vec::new();
 
     queue.push_back(ip);
+    let mut total_insns = 0u32;
+    const MAX_INSNS: u32 = 50_000;
 
     while let Some(addr) = queue.pop_front() {
         if visited.contains(&addr) || addr < ip || addr >= end_addr {
@@ -286,6 +288,8 @@ fn decode_all(
         let mut dec = Decoder::with_ip(64, &bytes[offset..], addr, DecoderOptions::NONE);
 
         while dec.can_decode() {
+            if total_insns >= MAX_INSNS { break; }
+            total_insns += 1;
             let ins = dec.decode();
             if ins.is_invalid() {
                 break;

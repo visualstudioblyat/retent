@@ -19,6 +19,7 @@ pub mod function;
 pub mod idioms;
 pub mod merge;
 pub mod propagate;
+pub mod prototype;
 pub mod sccp;
 pub mod structure;
 pub mod structs;
