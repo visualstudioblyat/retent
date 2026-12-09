@@ -24,7 +24,10 @@ const MIN_DISTINCT_OFFSETS: usize = 3;
 
 /// Maximum offset we consider valid for a struct field (256 KiB).
 /// Beyond this, it's likely not a struct access.
-const MAX_STRUCT_OFFSET: u64 = 256 * 1024;
+// Real structs rarely exceed 4KB. Stack frame offsets (0x2a8 etc)
+// should NOT be treated as struct fields. Lower limit rejects
+// stack-spill accesses that contaminate struct recovery.
+const MAX_STRUCT_OFFSET: u64 = 4096;
 
 // ---------------------------------------------------------------------------
 // Phase 1: Collect access patterns
@@ -251,10 +254,15 @@ fn find_candidates(
     let mut candidates = Vec::new();
 
     for (&base_var, accesses) in patterns {
-        // Consider any pointer base with enough accesses — not just parameters.
-        // RecStruct (USENIX 2026) and OSPREY (S&P 2021) both recover structs
-        // from stack-local bases, not just parameter pointers.
-        let _ = param_ids; // kept for future prioritization
+        // Only use PARAMETER pointers as struct bases.
+        // Stack-local bases mix up stack frame offsets with struct field offsets,
+        // producing invented fields (e.g., field_2a8 from stack spill at rsp-0x2a0+0x8).
+        // Research (OSPREY, RecStruct) handles stack locals but requires
+        // stack frame analysis to separate frame offsets from struct offsets.
+        // Without that analysis, param-only is the safe choice.
+        if !param_ids.contains(&base_var) {
+            continue;
+        }
 
         // Group by offset and collect the widest access at each offset.
         let mut fields: BTreeMap<u64, FieldInfo> = BTreeMap::new();
