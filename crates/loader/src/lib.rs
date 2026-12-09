@@ -831,12 +831,11 @@ mod tests {
 
     #[test]
     fn load_ls_binary() {
-        let path = Path::new("/home/ak/Desktop/zword/bench_bins/ls");
-        if !path.exists() {
-            eprintln!("test binary not found, skipping");
+        let Ok(path) = std::env::var("RETENT_TEST_LS") else {
+            eprintln!("RETENT_TEST_LS is unset, skipping fixture test");
             return;
-        }
-        let bin = load(path).expect("failed to load ls");
+        };
+        let bin = load(Path::new(&path)).expect("failed to load ls");
         assert_eq!(bin.format, Format::Elf);
         assert_eq!(bin.architecture, Arch::X86_64);
         assert!(bin.entry_point != 0, "entry point should be nonzero");
@@ -855,12 +854,11 @@ mod tests {
 
     #[test]
     fn plt_map_includes_global_data_symbols() {
-        let path = Path::new("/home/ak/Desktop/zword/bench_bins/ls");
-        if !path.exists() {
-            eprintln!("test binary not found, skipping");
+        let Ok(path) = std::env::var("RETENT_TEST_LS") else {
+            eprintln!("RETENT_TEST_LS is unset, skipping fixture test");
             return;
-        }
-        let bin = load(path).expect("failed to load ls");
+        };
+        let bin = load(Path::new(&path)).expect("failed to load ls");
 
         // R_X86_64_COPY relocations for global data should be in plt_map.
         let has_stdout = bin.plt_map.values().any(|n| n == "stdout");
@@ -878,12 +876,11 @@ mod tests {
 
     #[test]
     fn eh_frame_function_count() {
-        let path = Path::new("/home/ak/Desktop/zword/bench_bins/ls");
-        if !path.exists() {
-            eprintln!("test binary not found, skipping");
+        let Ok(path) = std::env::var("RETENT_TEST_LS") else {
+            eprintln!("RETENT_TEST_LS is unset, skipping fixture test");
             return;
-        }
-        let bin = load(path).expect("failed to load ls");
+        };
+        let bin = load(Path::new(&path)).expect("failed to load ls");
         eprintln!("functions:   {}", bin.functions.len());
         assert_eq!(bin.functions.len(), 323, "ls should have 323 FDEs");
         // All entries should have nonzero address and size.
@@ -899,12 +896,11 @@ mod tests {
 
     #[test]
     fn eh_frame_containing_function() {
-        let path = Path::new("/home/ak/Desktop/zword/bench_bins/ls");
-        if !path.exists() {
-            eprintln!("test binary not found, skipping");
+        let Ok(path) = std::env::var("RETENT_TEST_LS") else {
+            eprintln!("RETENT_TEST_LS is unset, skipping fixture test");
             return;
-        }
-        let bin = load(path).expect("failed to load ls");
+        };
+        let bin = load(Path::new(&path)).expect("failed to load ls");
 
         // 0xd470 is mid-function, should find containing function at 0xc370
         let f = bin.containing_function(0xd470).expect("should find function containing 0xd470");

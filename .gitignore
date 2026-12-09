@@ -2,3 +2,5 @@
 .retent/
 *.swp
 *.swo
+
+/decbench-results-*.zip

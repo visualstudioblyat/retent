@@ -2,8 +2,8 @@
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 RETENT="$DIR/target/debug/retent"
-LS="$HOME/Desktop/zword/bench_bins/ls"
-GIT="$HOME/Desktop/zword/bench_bins/git"
+LS="${RETENT_TEST_LS:-$HOME/Desktop/zword/bench_bins/ls}"
+GIT="${RETENT_TEST_GIT:-$HOME/Desktop/zword/bench_bins/git}"
 PASS=0; FAIL=0; CRASH=0
 
 test_func() {
