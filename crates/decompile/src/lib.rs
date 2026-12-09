@@ -142,22 +142,18 @@ pub fn decompile_with_strings(
     idioms::simplify(&mut result.inner);
 
     // Stage 4c-pre: Save copy relationships BEFORE SCCP eliminates them.
-    // Struct recovery needs to know which variables are copies of parameters.
     let pre_sccp_copies = structs::collect_copy_edges(&result.inner);
 
     // Stage 4c: SCCP — sparse conditional constant propagation.
     sccp::propagate(&mut result.inner);
 
     // Stage 4d/4e: Struct recovery + expression propagation.
-    // Skip on very large functions to avoid stack overflow in recursive expr walkers.
     if result.inner.blocks.len() <= 200 {
         structs::recover(&mut result.inner, &ssa.phis, &pre_sccp_copies);
         propagate::propagate(&mut result.inner);
     }
 
-    // Stage 4f: Phi-congruence merging — out-of-SSA translation.
-    // Merge SSA versions that are connected through phi nodes into single
-    // high-level variables, eliminating phi-copy assignments.
+    // Stage 4f: Phi-congruence merging
     merge::eliminate_phis(&mut result.inner, &ssa.phis);
 
     // Stage 5: Condense — fold temporaries, suppress noise, resolve strings.

@@ -301,13 +301,12 @@ fn decode_all(
                 FlowControl::UnconditionalBranch => {
                     if let Some(t) = near_target(&ins) {
                         if is_tail_call(t, ins_addr, ip, known_starts, &call_targets, bytes, ip) {
-                            // Tail call — don't follow into the other function.
                             tail_call_sites.insert(ins_addr);
                         } else {
-                            queue.push_back(t); // Internal jump — follow it
+                            queue.push_back(t);
                         }
                     }
-                    break; // Don't fall through after unconditional jump
+                    break;
                 }
                 FlowControl::ConditionalBranch => {
                     if let Some(t) = near_target(&ins) {
@@ -317,7 +316,7 @@ fn decode_all(
                     break; // Both paths are queued, stop linear decode here
                 }
                 FlowControl::IndirectBranch => {
-                    // Try jump table recovery before giving up.
+                    // 1. Try jump table recovery first.
                     let (targets, table_addr) = recover_jump_table_with_addr(&ins, &decoded, bytes, ip);
                     if !targets.is_empty() {
                         for t in &targets {
@@ -328,8 +327,11 @@ fn decode_all(
                             table_address: table_addr,
                             targets: targets.clone(),
                         });
-                        // Also queue fallthrough in case there's code after the table
                         queue.push_back(ins.next_ip());
+                    } else if is_got_indirect_jmp(&ins, got_names) {
+                        // 2. jmp *[rip+GOT] → tail call to an import.
+                        // GOT slots hold exactly one function pointer.
+                        tail_call_sites.insert(ins_addr);
                     }
                     break;
                 }
@@ -578,6 +580,29 @@ fn iced_reg_to_idx(reg: Register) -> u8 {
         Register::R9 => retent_ir::reg::R9,
         _ => retent_ir::reg::NONE,
     }
+}
+
+/// Check if an instruction is an indirect jmp through a GOT slot (jmp *[rip+disp]).
+/// Returns true when the GOT address resolves to a known import name.
+fn is_got_indirect_jmp(ins: &Instruction, got_names: &std::collections::HashMap<u64, String>) -> bool {
+    ins.op_count() >= 1
+        && ins.op_kind(0) == OpKind::Memory
+        && ins.memory_base() == Register::RIP
+        && got_names.contains_key(&ins.memory_displacement64())
+}
+
+/// Resolve the GOT target address and name from an indirect jmp/call.
+fn resolve_got_target(ins: &Instruction, got_names: &std::collections::HashMap<u64, String>) -> Option<(u64, String)> {
+    if ins.op_count() >= 1
+        && ins.op_kind(0) == OpKind::Memory
+        && ins.memory_base() == Register::RIP
+    {
+        let got_addr = ins.memory_displacement64();
+        if let Some(name) = got_names.get(&got_addr) {
+            return Some((got_addr, name.clone()));
+        }
+    }
+    None
 }
 
 fn is_noreturn_call_with_got(ins: &Instruction, got_names: &std::collections::HashMap<u64, String>) -> bool {
