@@ -103,6 +103,12 @@ impl<'a> EmitCtx<'a> {
         self.line("#include <stdlib.h>");
         self.line("#include <string.h>");
         self.line("#include <stdio.h>");
+        self.line("#include <errno.h>");
+        self.line("#include <locale.h>");
+        self.line("#include <wchar.h>");
+        self.line("#include <wctype.h>");
+        self.line("typedef __uint128_t uint128_t;");
+        self.line("extern char *__progname;");
         self.blank();
         self.emit_extern_declarations();
         self.emit_struct_defs();
@@ -158,6 +164,18 @@ impl<'a> EmitCtx<'a> {
             "feof", "ferror", "clearerr", "fileno",
             "fwrite_unlocked", "fflush_unlocked", "fputs_unlocked", "fread_unlocked",
             "__overflow", "__underflow",
+            "mempcpy", "memmem", "rawmemchr",
+            "dcgettext", "gettext", "ngettext", "bindtextdomain", "textdomain",
+            "__readlink_chk", "__xstat", "__lxstat", "__fxstat",
+            "__errno_location", "__ctype_b_loc", "__ctype_tolower_loc",
+            "__printf_chk", "__fprintf_chk", "__sprintf_chk", "__snprintf_chk",
+            "__memcpy_chk", "__memmove_chk", "__strcpy_chk",
+            "__progname", "__environ",
+            "setlocale", "nl_langinfo", "mbrtowc", "wcwidth", "iswprint",
+            "getpwnam", "getpwuid", "getgrnam", "getgrgid",
+            "readlink", "readdir", "getcwd", "getopt_long",
+            "fnmatch", "glob", "globfree",
+            "acl_get_file", "acl_free", "acl_to_text", "acl_extended_file",
             "perror", "strerror", "strerror_r",
             "isatty", "isprint", "isspace", "isdigit", "isalpha", "isalnum", "toupper", "tolower",
             "open", "close", "read", "write", "lseek", "stat", "fstat", "lstat",
@@ -298,7 +316,8 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     param.name.clone()
                 };
-                let _ = write!(self.output, "{} {}", format_ctype(&param.ty), name);
+                let ty = if matches!(param.ty, CType::Void) { &CType::U64 } else { &param.ty };
+                let _ = write!(self.output, "{} {}", format_ctype(ty), name);
             }
         }
 
@@ -697,7 +716,11 @@ impl<'a> EmitCtx<'a> {
     fn fmt_call(&self, target: &CallTarget, args: &[Expr]) -> String {
         let name = match target {
             CallTarget::Direct(name) => name.clone(),
-            CallTarget::Indirect(expr) => format!("({})", self.fmt_expr(expr)),
+            CallTarget::Indirect(expr) => {
+                let nargs = args.len();
+                let params = (0..nargs).map(|_| "uint64_t").collect::<Vec<_>>().join(", ");
+                format!("((uint64_t (*)({}))({}))", params, self.fmt_expr(expr))
+            }
             CallTarget::Address(addr) => format!("sub_{:x}", addr),
         };
         let arg_text: Vec<String> = args.iter().map(|a| self.fmt_expr(a)).collect();
