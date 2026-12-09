@@ -754,8 +754,14 @@ mod tests {
         let mut func = make_func(stmts, term);
         propagate(&mut func);
 
-        // The Call statement should be removed (inlined into terminator).
-        assert!(func.blocks[0].stmts.is_empty());
+        // The Call result is inlined into the terminator.
+        // The original Call is preserved with result=None for side effects.
+        assert_eq!(func.blocks[0].stmts.len(), 1);
+        if let Statement::Call { result, .. } = &func.blocks[0].stmts[0] {
+            assert!(result.is_none(), "preserved call should have result=None");
+        } else {
+            panic!("expected preserved Call statement");
+        }
         if let Terminator::CondBranch { condition, .. } = &func.blocks[0].terminator {
             if let Expr::BinOp { lhs, .. } = condition {
                 assert!(matches!(lhs.as_ref(), Expr::Call { .. }));

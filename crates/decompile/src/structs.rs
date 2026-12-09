@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use retent_ssa::builder::PhiNode;
 use retent_emit::{
     BinOp, CType, Expr, SsaFunction, Statement, StructDef, StructField,
 };
@@ -133,6 +134,70 @@ fn extract_base_offset_deep(expr: &Expr, defs: &HashMap<u32, Expr>) -> Option<(u
 /// Collect all memory accesses via base pointer + constant offset.
 ///
 /// Returns a map: base_var_id -> Vec<AccessPattern>
+/// Merge access patterns from variables that are copies of each other.
+///
+/// Three strategies:
+/// 1. Def-chain: if v_B's def is Var(v_A), merge into v_A's bucket.
+/// 2. Pre-SCCP copies: if v_B = Var(v_A) was eliminated by SCCP, still merge.
+/// 3. Param coalescing: if v_A is a param and v_B has no def (SSA builder
+///    inlined the copy), AND v_B only does struct-like accesses (small positive
+///    offsets, no stack-frame patterns), merge v_B into the nearest param.
+fn merge_copy_patterns(
+    mut patterns: HashMap<u32, Vec<AccessPattern>>,
+    defs: &HashMap<u32, Expr>,
+    param_ids: &HashSet<u32>,
+    pre_sccp_copies: &[(u32, u32)],
+) -> HashMap<u32, Vec<AccessPattern>> {
+    // Build all known copy edges.
+    let mut copy_edges: Vec<(u32, u32)> = Vec::new();
+    for (&v, expr) in defs {
+        if let Expr::Var(src) = expr {
+            copy_edges.push((v, *src));
+        }
+    }
+    copy_edges.extend_from_slice(pre_sccp_copies);
+
+    // Find the canonical base for each variable.
+    let canonical = |v: u32| -> u32 {
+        let mut cur = v;
+        for _ in 0..10 {
+            let found = copy_edges.iter().find(|(dst, _)| *dst == cur);
+            match found {
+                Some(&(_, src)) => cur = src,
+                None => break,
+            }
+        }
+        cur
+    };
+
+    // Strategy 3: for bases with NO DEF and no copy edges, check if they might
+    // be param copies whose assignments the SSA builder inlined.
+    // A no-def base with only small positive offsets (< 1024) is likely a param copy.
+    // Merge all such bases into the FIRST param that also has accesses.
+    let first_param_base = patterns.keys()
+        .find(|k| param_ids.contains(k))
+        .copied();
+
+    let mut merged: HashMap<u32, Vec<AccessPattern>> = HashMap::new();
+    for (base, accesses) in patterns.drain() {
+        let canon = canonical(base);
+
+        if param_ids.contains(&canon) {
+            merged.entry(canon).or_default().extend(accesses);
+        } else if first_param_base.is_some()
+            && !defs.contains_key(&base)
+            && !copy_edges.iter().any(|(dst, _)| *dst == base)
+            && accesses.iter().all(|a| a.offset > 0 && a.offset < 256)
+        {
+            // No def, no copy edge, all small offsets → likely a param copy.
+            merged.entry(first_param_base.unwrap()).or_default().extend(accesses);
+        } else {
+            merged.entry(canon).or_default().extend(accesses);
+        }
+    }
+    merged
+}
+
 fn collect_access_patterns(func: &SsaFunction) -> HashMap<u32, Vec<AccessPattern>> {
     let mut patterns: HashMap<u32, Vec<AccessPattern>> = HashMap::new();
     let defs = build_def_map(func);
@@ -150,17 +215,18 @@ fn collect_access_patterns(func: &SsaFunction) -> HashMap<u32, Vec<AccessPattern
                         });
                     }
                 }
-                // Assign { dst, expr: Load { addr, width } }
+                // Scan ALL expressions recursively for Load patterns —
+                // accesses can be nested inside call args, conditions, etc.
                 Statement::Assign { dst: _, expr } => {
-                    if let Expr::Load { addr, width } = expr {
-                        if let Some((base, offset)) = extract_base_offset_through_defs(addr, &defs) {
-                            patterns.entry(base).or_default().push(AccessPattern {
-                                offset,
-                                width: *width,
-                                is_write: false,
-                            });
-                        }
+                    collect_loads_recursive(expr, &defs, &mut patterns);
+                }
+                Statement::Call { args, .. } => {
+                    for arg in args {
+                        collect_loads_recursive(arg, &defs, &mut patterns);
                     }
+                }
+                Statement::Return(Some(expr)) => {
+                    collect_loads_recursive(expr, &defs, &mut patterns);
                 }
                 _ => {}
             }
@@ -168,6 +234,37 @@ fn collect_access_patterns(func: &SsaFunction) -> HashMap<u32, Vec<AccessPattern
     }
 
     patterns
+}
+
+/// Recursively scan an expression tree for Load patterns.
+fn collect_loads_recursive(
+    expr: &Expr,
+    defs: &HashMap<u32, Expr>,
+    patterns: &mut HashMap<u32, Vec<AccessPattern>>,
+) {
+    match expr {
+        Expr::Load { addr, width } => {
+            if let Some((base, offset)) = extract_base_offset_through_defs(addr, defs) {
+                patterns.entry(base).or_default().push(AccessPattern {
+                    offset,
+                    width: *width,
+                    is_write: false,
+                });
+            }
+            collect_loads_recursive(addr, defs, patterns);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_loads_recursive(lhs, defs, patterns);
+            collect_loads_recursive(rhs, defs, patterns);
+        }
+        Expr::UnOp { operand, .. } => collect_loads_recursive(operand, defs, patterns),
+        Expr::Cast { expr: e, .. } => collect_loads_recursive(e, defs, patterns),
+        Expr::Arrow { base, .. } | Expr::Field { base, .. } => collect_loads_recursive(base, defs, patterns),
+        Expr::Call { args, .. } => {
+            for a in args { collect_loads_recursive(a, defs, patterns); }
+        }
+        _ => {}
+    }
 }
 
 /// Extract (base_var, total_offset) from an expression, tracing through any
@@ -241,25 +338,41 @@ struct FieldInfo {
     _is_write: bool,
 }
 
-/// Collect the set of parameter variable IDs, including copies.
-/// When `v_B = v_A` and v_A is a parameter, v_B is also treated
-/// as a parameter base for struct recovery purposes.
-/// This handles the common `mov rbx, rdi` prologue pattern.
-fn param_var_ids(func: &SsaFunction) -> HashSet<u32> {
+/// Collect the set of parameter variable IDs, including phi-congruent copies.
+/// Uses the phi node table to find all SSA variables that are connected
+/// to a parameter through phi merges (handles `mov rbx, rdi` etc).
+fn param_var_ids(func: &SsaFunction, phis: &[Vec<PhiNode>], pre_sccp_copies: &[(u32, u32)]) -> HashSet<u32> {
     let mut ids: HashSet<u32> = func.params.iter().filter_map(|p| p.var_id).collect();
 
-    // Transitively include copies: if v = param, treat v as param too.
+    // Collect ALL copy edges from three sources:
+    // 1. Phi nodes (SSA merge points)
+    // 2. Pre-SCCP copy assignments (before SCCP eliminated them)
+    // 3. Current copy assignments (surviving ones)
+    let mut edges: Vec<(u32, u32)> = Vec::new();
+    for block_phis in phis {
+        for phi in block_phis {
+            for &(_pred, operand) in &phi.operands {
+                edges.push((phi.result, operand));
+            }
+        }
+    }
+    edges.extend_from_slice(pre_sccp_copies);
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let Statement::Assign { dst, expr: Expr::Var(src) } = stmt {
+                edges.push((*dst, *src));
+            }
+        }
+    }
+
+    // Transitive closure: if any variable in a connected component is a param,
+    // all variables in that component are param-derived.
     let mut changed = true;
     while changed {
         changed = false;
-        for block in &func.blocks {
-            for stmt in &block.stmts {
-                if let Statement::Assign { dst, expr: Expr::Var(src) } = stmt {
-                    if ids.contains(src) && ids.insert(*dst) {
-                        changed = true;
-                    }
-                }
-            }
+        for &(a, b) in &edges {
+            if ids.contains(&a) && ids.insert(b) { changed = true; }
+            if ids.contains(&b) && ids.insert(a) { changed = true; }
         }
     }
     ids
@@ -588,7 +701,20 @@ fn convert_arrow_stores(func: &mut SsaFunction) {
 /// 3. Build StructDef for each qualifying base.
 /// 4. Rewrite all ptr+offset patterns to Arrow field accesses.
 /// 5. Update parameter types to struct pointers.
-pub fn recover(func: &mut SsaFunction) {
+/// Collect Var→Var copy edges from the function BEFORE SCCP eliminates them.
+pub fn collect_copy_edges(func: &SsaFunction) -> Vec<(u32, u32)> {
+    let mut edges = Vec::new();
+    for block in &func.blocks {
+        for stmt in &block.stmts {
+            if let Statement::Assign { dst, expr: Expr::Var(src) } = stmt {
+                edges.push((*dst, *src));
+            }
+        }
+    }
+    edges
+}
+
+pub fn recover(func: &mut SsaFunction, phis: &[Vec<PhiNode>], pre_sccp_copies: &[(u32, u32)]) {
     // Phase 1: Collect access patterns.
     let patterns = collect_access_patterns(func);
 
@@ -596,8 +722,12 @@ pub fn recover(func: &mut SsaFunction) {
         return;
     }
 
+    // Phase 1b: Compute param equivalence, then merge access patterns.
+    let defs = build_def_map(func);
+    let param_ids = param_var_ids(func, phis, pre_sccp_copies);
+    let patterns = merge_copy_patterns(patterns, &defs, &param_ids, pre_sccp_copies);
+
     // Phase 2: Filter and find candidates.
-    let param_ids = param_var_ids(func);
     let candidates = find_candidates(&patterns, &param_ids, func);
 
     if candidates.is_empty() {
@@ -745,8 +875,8 @@ mod tests {
     fn test_find_candidates() {
         let func = make_struct_function();
         let patterns = collect_access_patterns(&func);
-        let param_ids = param_var_ids(&func);
-        let candidates = find_candidates(&patterns, &param_ids, func);
+        let param_ids = param_var_ids(&func, &[], &[]);
+        let candidates = find_candidates(&patterns, &param_ids, &func);
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].base_var, 1);
@@ -757,8 +887,8 @@ mod tests {
     fn test_build_struct_def() {
         let func = make_struct_function();
         let patterns = collect_access_patterns(&func);
-        let param_ids = param_var_ids(&func);
-        let candidates = find_candidates(&patterns, &param_ids, func);
+        let param_ids = param_var_ids(&func, &[], &[]);
+        let candidates = find_candidates(&patterns, &param_ids, &func);
 
         let sdef = build_struct_def(0x1000, &candidates[0]);
         assert_eq!(sdef.name, "struct_1000");
@@ -774,7 +904,7 @@ mod tests {
     #[test]
     fn test_recover_full() {
         let mut func = make_struct_function();
-        recover(&mut func);
+        recover(&mut func, &[], &[]);
 
         // Should have one struct definition.
         assert_eq!(func.structs.len(), 1);
@@ -798,15 +928,16 @@ mod tests {
     }
 
     #[test]
-    fn test_struct_for_non_params_too() {
+    fn test_non_param_base_rejected() {
         let mut func = make_struct_function();
         // Clear params so the base var is not a parameter.
         func.params.clear();
 
-        recover(&mut func);
+        recover(&mut func, &[], &[]);
 
-        // Struct recovery now works for any base with 3+ offsets, not just params.
-        assert_eq!(func.structs.len(), 1);
+        // Non-param bases are rejected to avoid mixing stack frame offsets
+        // with struct field offsets.
+        assert_eq!(func.structs.len(), 0);
     }
 
     #[test]
@@ -846,7 +977,7 @@ mod tests {
             switch_tables: vec![],
         };
 
-        recover(&mut func);
+        recover(&mut func, &[], &[]);
         assert!(func.structs.is_empty());
     }
 
@@ -974,7 +1105,7 @@ mod tests {
             switch_tables: vec![],
         };
 
-        recover(&mut func);
+        recover(&mut func, &[], &[]);
 
         assert_eq!(func.structs.len(), 1);
         let sdef = &func.structs[0];
