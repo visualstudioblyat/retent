@@ -33,7 +33,7 @@ Uninspected: store invalidation behavior, FLIRT false positive rate on non-libc 
 |---|---|---|---|---|---|---|
 | Decode x86-64 instructions | All user-mode insns | iced-x86 handles decode; lift covers ~40 opcodes | 2 | pass | 11 functions across ls+git, 0 crashes | SSE-heavy function |
 | Function boundary detection | .eh_frame FDEs | 323 on ls, 74K on Chromium | 2 | pass | integration.sh | Stripped binary with no .eh_frame |
-| Call site recovery | Every call instruction visible | 76/71 vs zword (10 functions) | 2 | pass | Per-site trace on 0xbdb0: 12/12 | 0xaf50 (4/7) |
+| Call site recovery | Every call instruction visible | 13/13 on 0xbdb0, 2/2 on 0xaf50. 20/33 on 0xb250, 5/27 on 0x6e50 | 2 | **partial** | Per-site trace 0xbdb0 ✓, 0xaf50 ✓. Prior "76/71 vs zword" was inflated (extern decls + wrong boundaries). 0xb250 and 0x6e50 uninvestigated | Trace 0xb250 and 0x6e50 per-site |
 | Struct field recovery | Correct offsets from access patterns | 7/7 on 0xbdb0, 6/6 on 0x9ef0 | 2 | pass | Ground truth via objdump, two-pointer test | Stack-local structs |
 | Known function signatures | libc names, param types, return types | 100+ sigs, FLIRT 3383 patterns | 1 | open | FLIRT matches on ls; false positive rate unmeasured | Non-libc binary |
 | Control flow structuring | Readable if/else/while/switch | 86% goto reduction (measured on ls) | 1 | open | Goto count; no readability study | User evaluation |
@@ -45,7 +45,7 @@ Uninspected: store invalidation behavior, FLIRT false positive rate on non-libc 
 
 ## 4. Dimension checks
 
-**Correctness:** A wrong call site (name on unreachable branch) can get credit under the current integration check. The two-pointer test rejects cross-leaked fields. Compilability check is the strictest gate — 3/4 functions fail.
+**Correctness:** The integration checker has three demonstrated weaknesses: (1) it counts grep hits including extern declarations — a function with 7 extern declarations and 0 body calls scores 7; (2) the min-line threshold of 3 passes on trivial output (3 lines of boilerplate); (3) it cannot distinguish a call name on a reachable branch from one on an unreachable branch. The two-pointer test correctly rejects cross-leaked fields by checking each param's declared struct type. Compilability is the strictest gate — 3/4 functions fail.
 
 **Coverage:** x86-64 ELF only. No PE tested. No 32-bit tested. SSE partially lifted. AVX untested.
 
