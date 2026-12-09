@@ -241,26 +241,64 @@ struct FieldInfo {
     _is_write: bool,
 }
 
-/// Collect the set of parameter variable IDs.
+/// Collect the set of parameter variable IDs, including copies.
+/// When `v_B = v_A` and v_A is a parameter, v_B is also treated
+/// as a parameter base for struct recovery purposes.
+/// This handles the common `mov rbx, rdi` prologue pattern.
 fn param_var_ids(func: &SsaFunction) -> HashSet<u32> {
-    func.params.iter().filter_map(|p| p.var_id).collect()
+    let mut ids: HashSet<u32> = func.params.iter().filter_map(|p| p.var_id).collect();
+
+    // Transitively include copies: if v = param, treat v as param too.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &func.blocks {
+            for stmt in &block.stmts {
+                if let Statement::Assign { dst, expr: Expr::Var(src) } = stmt {
+                    if ids.contains(src) && ids.insert(*dst) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    ids
 }
 
 /// Filter access patterns to find valid struct candidates.
 fn find_candidates(
     patterns: &HashMap<u32, Vec<AccessPattern>>,
     param_ids: &HashSet<u32>,
+    func: &SsaFunction,
 ) -> Vec<StructCandidate> {
     let mut candidates = Vec::new();
 
+    // Build def map to trace bases through copies.
+    let defs = build_def_map(func);
+
     for (&base_var, accesses) in patterns {
         // Only use PARAMETER pointers as struct bases.
-        // Stack-local bases mix up stack frame offsets with struct field offsets,
-        // producing invented fields (e.g., field_2a8 from stack spill at rsp-0x2a0+0x8).
-        // Research (OSPREY, RecStruct) handles stack locals but requires
-        // stack frame analysis to separate frame offsets from struct offsets.
-        // Without that analysis, param-only is the safe choice.
-        if !param_ids.contains(&base_var) {
+        // Also accept bases that trace through defs to a parameter
+        // (handles the common `mov rbx, rdi` prologue pattern where
+        // rbx holds arg0 but isn't directly in param_ids).
+        let is_param_derived = param_ids.contains(&base_var) || {
+            // Trace through defs: if base_var's definition chain
+            // eventually reaches a param, it's param-derived.
+            let mut cur = base_var;
+            let mut found = false;
+            for _ in 0..10 { // depth limit
+                if param_ids.contains(&cur) {
+                    found = true;
+                    break;
+                }
+                match defs.get(&cur) {
+                    Some(Expr::Var(src)) => cur = *src,
+                    _ => break,
+                }
+            }
+            found
+        };
+        if !is_param_derived {
             continue;
         }
 
@@ -560,7 +598,7 @@ pub fn recover(func: &mut SsaFunction) {
 
     // Phase 2: Filter and find candidates.
     let param_ids = param_var_ids(func);
-    let candidates = find_candidates(&patterns, &param_ids);
+    let candidates = find_candidates(&patterns, &param_ids, func);
 
     if candidates.is_empty() {
         return;
@@ -708,7 +746,7 @@ mod tests {
         let func = make_struct_function();
         let patterns = collect_access_patterns(&func);
         let param_ids = param_var_ids(&func);
-        let candidates = find_candidates(&patterns, &param_ids);
+        let candidates = find_candidates(&patterns, &param_ids, func);
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].base_var, 1);
@@ -720,7 +758,7 @@ mod tests {
         let func = make_struct_function();
         let patterns = collect_access_patterns(&func);
         let param_ids = param_var_ids(&func);
-        let candidates = find_candidates(&patterns, &param_ids);
+        let candidates = find_candidates(&patterns, &param_ids, func);
 
         let sdef = build_struct_def(0x1000, &candidates[0]);
         assert_eq!(sdef.name, "struct_1000");
