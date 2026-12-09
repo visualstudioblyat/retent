@@ -465,8 +465,12 @@ fn has_conflicting_overlaps(fields: &BTreeMap<u64, FieldInfo>) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Build a StructDef from a candidate, inferring padding from gaps.
-fn build_struct_def(func_addr: u64, candidate: &StructCandidate) -> StructDef {
-    let name = format!("struct_{:x}", func_addr);
+fn build_struct_def(func_addr: u64, candidate: &StructCandidate, index: usize) -> StructDef {
+    let name = if index == 0 {
+        format!("struct_{:x}", func_addr)
+    } else {
+        format!("struct_{:x}_{}", func_addr, index + 1)
+    };
     let mut fields = Vec::new();
     let mut prev_end: u64 = 0;
 
@@ -738,8 +742,8 @@ pub fn recover(func: &mut SsaFunction, phis: &[Vec<PhiNode>], pre_sccp_copies: &
     let mut rewrites: HashMap<u32, RewriteInfo> = HashMap::new();
     let mut struct_defs = Vec::new();
 
-    for candidate in &candidates {
-        let sdef = build_struct_def(func.entry, candidate);
+    for (ci, candidate) in candidates.iter().enumerate() {
+        let sdef = build_struct_def(func.entry, candidate, ci);
 
         let mut offset_to_field = HashMap::new();
         for field in &sdef.fields {
@@ -890,7 +894,7 @@ mod tests {
         let param_ids = param_var_ids(&func, &[], &[]);
         let candidates = find_candidates(&patterns, &param_ids, &func);
 
-        let sdef = build_struct_def(0x1000, &candidates[0]);
+        let sdef = build_struct_def(0x1000, &candidates[0], 0);
         assert_eq!(sdef.name, "struct_1000");
 
         // Should have fields at 0, 8, 0x10, 0x70 plus padding.

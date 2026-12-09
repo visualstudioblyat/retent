@@ -4,8 +4,8 @@
 
 The user of retent, decompiling x86-64 ELF binaries, is promised struct field
 recovery from binary access patterns on parameter pointers. The supported target
-is x86-64 ELF (tested on coreutils `ls`). Excluded: stack-local struct bases,
-non-ELF formats, non-x86 architectures.
+is x86-64 ELF (tested on coreutils `ls` and a synthetic two-pointer binary).
+Excluded: stack-local struct bases, non-ELF formats, non-x86 architectures.
 
 ## Defect
 
@@ -16,6 +16,36 @@ Before the fix, retent emitted either:
 - Invented fields: `field_2a8, field_2b0, field_2b8` (stack frame offsets
   contaminating struct offsets)
 - No struct at all (after the param-only filter was added)
+
+## Ground truth (per instruction)
+
+The copy connecting the two registers:
+```
+0xbdc6: mov %rdi,%rbx      (arg0 saved to callee-save RBX)
+```
+
+RDI-relative accesses (arg0 before copy):
+```
+0xbfdb: mov  0x28(%rdi),%rdx    base=RDI  disp=0x28  width=8  read
+0xbfdf: cmp  0x30(%rdi),%rdx    base=RDI  disp=0x30  width=8  read
+0xbfe9: mov  %rcx,0x28(%rdi)    base=RDI  disp=0x28  width=8  write
+```
+
+RBX-relative accesses (arg0 after copy):
+```
+0xbe29: cmpb $0x0,0xb8(%rbx)    base=RBX  disp=0xb8  width=1  read
+0xbe6b: cmpb $0x0,0xb8(%rbx)    base=RBX  disp=0xb8  width=1  read
+0xbee7: mov  0xb0(%rbx),%rcx    base=RBX  disp=0xb0  width=8  read
+0xbf60: mov  0x20(%rbx),%rdi    base=RBX  disp=0x20  width=8  read
+0xbfb0: mov  0xa8(%rbx),%edx    base=RBX  disp=0xa8  width=4  read
+0xbfb6: mov  0x30(%rbx),%esi    base=RBX  disp=0x30  width=4  read
+0xbfb9: movzbl 0xb8(%rbx),%edi  base=RBX  disp=0xb8  width=1  read
+0xbfff: mov  0x58(%rbx),%rdi    base=RBX  disp=0x58  width=8  read
+```
+
+Distinct offsets: 0x20(8), 0x28(8), 0x30(4), 0x58(8), 0xa8(4), 0xb0(8), 0xb8(1).
+Signedness, field boundaries between adjacent fields, and the meaning of
+intervening padding bytes remain unknown from the binary alone.
 
 ## Root cause (traced through the pipeline)
 
@@ -29,25 +59,25 @@ Struct scanner: sees v214 with NO DEF in the def map
                 accesses at 0xa8, 0x30, 0xb8 through v214 are lost
 ```
 
-The fundamental problem: the SSA builder eliminates Var→Var copies before
-the struct scanner runs. The def map has no entry for bases that were copies
-of parameters.
+## Fix (commits 77145d3, latest)
 
-## Fix (commit 77145d3)
+Four changes:
 
-Three changes in `crates/decompile/src/structs.rs`:
-
-1. **Recursive Load scanning**: `collect_loads_recursive` finds accesses
+1. **Recursive Load scanning** (`collect_loads_recursive`): finds accesses
    inside call arguments and nested expressions, not just top-level
    Store/Load statements.
 
-2. **Pre-SCCP copy preservation**: `collect_copy_edges` runs before SCCP,
+2. **Pre-SCCP copy preservation** (`collect_copy_edges`): runs before SCCP,
    saves Var→Var edges. Passed to struct recovery through the pipeline.
 
 3. **Param coalescing**: bases with no def AND no copy edges AND only
-   struct-like accesses (positive offsets < 256) are merged into the
-   nearest param base's access bucket. This catches the SSA-inlined
-   copies that have no trace in the def map.
+   struct-like accesses (positive offsets < 256, > 0) are merged into the
+   nearest param base's access bucket. This catches SSA-inlined copies.
+   Only fires for bases NOT already in param_ids — actual params stay separate.
+
+4. **Per-candidate struct naming**: when a function has multiple struct
+   candidates, each gets a unique name (`struct_ADDR`, `struct_ADDR_2`, etc.)
+   instead of sharing the same name.
 
 ## After
 
@@ -67,45 +97,66 @@ struct struct_bdb0 {
 };
 ```
 
-7 fields, all matching the binary's ground truth.
+7 fields, all matching the binary's ground truth offsets.
+
+## Two-pointer test (the false pass the reviewer predicted)
+
+Synthetic binary `tests/two_structs.c`: two params (Alpha at RDI, Beta at RSI),
+shared offset 0x28, distinctive offsets 0x20/0x30 (Alpha) and 0x30/0x38 (Beta).
+
+Result: **two separate structs recovered.** Each distinctive access stays with
+its own parameter. The shared offset 0x28 appears in both structs correctly.
+The merge heuristic did not fire because both bases are actual params.
+
+```c
+struct struct_1170_2 {   // Alpha / arg0
+    uint64_t field_20;   // distinctive ✓
+    uint64_t field_28;   // shared ✓
+    uint32_t field_30;   // distinctive ✓
+};
+struct struct_1170 {     // Beta / arg1
+    uint64_t field_28;   // shared ✓
+    uint64_t field_30;   // distinctive ✓
+    uint32_t field_38;   // distinctive ✓
+};
+```
+
+This test is in `tests/integration.sh` as check #13.
+
+## False passes identified and status
+
+1. **Two unrelated pointers sharing an offset** — TESTED AND REJECTED.
+   The merge heuristic only fires for no-def/no-copy bases, never for
+   actual params. Two-pointer test proves separation.
+
+2. **field_0 false positive** — CORRECTED. The `offset > 0` guard in the
+   merge heuristic excludes offset-0 accesses from coalescing. The
+   seven-field struct in the current output has no field_0. The handoff
+   previously mentioned it from a mid-development state; it no longer exists.
 
 ## Reproduction
 
 ```bash
 cd ~/Desktop/retent
 cargo build
-# Defect case — expect 7 fields matching ground truth:
+# Primary case — expect 7 fields (0x20–0xb8):
 ./target/debug/retent decompile ~/Desktop/zword/bench_bins/ls 0xbdb0 | head -20
 # Ground truth:
-objdump -d ~/Desktop/zword/bench_bins/ls --start-address=0xbdb0 --stop-address=0xc050 | grep '(%rbx)'
+objdump -d ~/Desktop/zword/bench_bins/ls --start-address=0xbdb0 --stop-address=0xc050 | grep -E '\(%rbx\)|\(%rdi\)'
 # Neighboring case — 6 fields, no regression:
 ./target/debug/retent decompile ~/Desktop/zword/bench_bins/ls 0x9ef0 | grep struct -A 10
-# Ambiguous case — no struct (stack-local base):
-./target/debug/retent decompile ~/Desktop/zword/bench_bins/ls 0x6e50 | grep struct
-# Integration:
+# Two-pointer case — 2 separate structs:
+./target/debug/retent decompile tests/two_structs 0x1170
+# Full integration (13 checks):
 bash tests/integration.sh
 ```
 
-## Plausible false passes identified
+## Remaining
 
-1. The param coalescing heuristic (offset < 256, no def) could incorrectly
-   merge a truly separate pointer's accesses into arg0. Test with a function
-   that takes two struct pointers with overlapping offset ranges.
-
-2. `field_0` (uint8_t) appears as a minor false positive from a no-def base
-   at offset 0. Needs access-site uniqueness: only merge a base if its offset
-   set doesn't create conflicts with existing param accesses.
-
-## Smallest remaining counterexample
-
-Stack-local struct recovery is still unsupported. When a function allocates
-a struct on the stack (`sub rsp, 0x100; lea rdi, [rsp+0x10]; call init`)
-and accesses it at multiple offsets, the struct scanner rejects the base
-because it's not a parameter. Fixing this requires:
-- Frame analysis: subtract the frame allocation offset from stack accesses
-- Distinguish stack slots from struct fields by analyzing whether the offset
-  pattern matches a declared local variable or a struct layout
-
-Discriminating test: find or construct a function with a stack-allocated
-struct (3+ field accesses through rsp+offset) and verify the scanner either
-recovers it correctly or honestly emits no struct (not invented fields).
+- **Stack-local struct recovery** still unsupported. Needs frame offset subtraction.
+- **Merge heuristic scope**: the coalescing (strategy 3) is a guess for bases
+  with no provenance. It works on 0xbdb0 because the binary's pattern matches
+  (single param copied to callee-save). A function where an unrelated local
+  pointer happens to access small positive offsets with no def could still be
+  incorrectly merged. The next discriminating test: a function with a local
+  malloc'd pointer (not a param) accessing offsets < 256.
